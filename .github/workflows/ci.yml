@@ -1,13 +1,9 @@
-name: CI Build
+name: CI Check
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
-  workflow_dispatch:
 
 jobs:
   build:
@@ -24,10 +20,3 @@ jobs:
 
       - name: Build Release
         run: cargo build --release
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: battery_dock-windows-x64
-          path: target/release/battery_dock.exe
-          retention-days: 14
