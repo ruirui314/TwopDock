@@ -14,6 +14,12 @@ const DEVPKEY_BLUETOOTH_BATTERY: DEVPROPKEY = DEVPROPKEY {
     pid: 2,
 };
 
+// {83DA6326-97A6-4088-9453-A1923F573B29}, pid = 15 -> DEVPKEY_Device_IsConnected
+const DEVPKEY_DEVICE_IS_CONNECTED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x83DA6326_97A6_4088_9453_A1923F573B29),
+    pid: 15,
+};
+
 fn infer_category(name: &str) -> DeviceCategory {
     let lower = name.to_lowercase();
     if lower.contains("mouse") || lower.contains("鼠标") || lower.contains("viper") {
@@ -63,6 +69,21 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
             .is_ok()
                 && batt <= 100
             {
+                // 已配对但未连接的蓝牙设备仍会保留在 PnP 树并缓存上次电量，通过 IsConnected 区分在线/离线
+                let mut is_conn: u8 = 0;
+                let mut conn_req = 0u32;
+                let conn_ok = SetupDiGetDevicePropertyW(
+                    dev_info,
+                    &dev_data,
+                    &DEVPKEY_DEVICE_IS_CONNECTED,
+                    &mut prop_type,
+                    Some(std::slice::from_raw_parts_mut(&mut is_conn as *mut u8, 1)),
+                    Some(&mut conn_req),
+                    0,
+                )
+                .is_ok();
+                let online = !(conn_ok && is_conn == 0);
+
                 let mut name_buf = [0u16; 128];
                 let mut name_req = 0u32;
                 let name = if SetupDiGetDevicePropertyW(
@@ -92,6 +113,7 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
                     let clean_name = name
                         .trim()
                         .replace(" Hands-Free AG Audio", "")
+                        .replace(" Hands-Free AG", "")
                         .replace(" Hands-Free", "")
                         .replace(" Stereo", "")
                         .replace(" Avrcp Transport", "")
@@ -104,7 +126,7 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
                         category: cat,
                         percentage: Some(batt),
                         charging: false,
-                        online: true,
+                        online,
                         connection: "蓝牙".to_string(),
                     });
                 }

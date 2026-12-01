@@ -7,7 +7,7 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeviceCategory {
     Mouse,
     Headset,
@@ -15,7 +15,7 @@ pub enum DeviceCategory {
     Keyboard,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceBattery {
     pub id: String,
     pub name: String,
@@ -27,13 +27,21 @@ pub struct DeviceBattery {
     pub connection: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// 检测间隔（秒）：15, 30, 60, 120, 300
     pub poll_interval_secs: u64,
     /// 同品类设备合并显示（底部细线上下堆叠）
     pub merge_same_category: bool,
+    /// 电量充足时是否使用 Windows 系统主题色（默认开启）
+    #[serde(default = "default_true")]
+    pub use_system_accent: bool,
     /// 休眠/未开机设备是否隐藏（false = 半透明置灰显示）
+    #[serde(default)]
     pub hide_sleeping: bool,
 }
 
@@ -42,6 +50,7 @@ impl Default for AppConfig {
         Self {
             poll_interval_secs: 60,
             merge_same_category: true,
+            use_system_accent: true,
             hide_sleeping: false,
         }
     }

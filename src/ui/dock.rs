@@ -1,7 +1,8 @@
 use crate::config::{AppConfig, DeviceBattery, DeviceCategory};
 use crate::ui::d2d::{
     battery_accent_color, draw_category_icon, draw_chevron_up, draw_text, fill_rounded,
-    get_window_dpi_scale, is_system_dark_taskbar, rgba, D2dResources, LayeredSurface,
+    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, rgba, D2dResources,
+    LayeredSurface,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DockSlot {
     pub category: DeviceCategory,
     pub items: Vec<DeviceBattery>,
@@ -40,7 +41,12 @@ pub struct DockState {
     pub has_more: bool,
     pub hover_idx: Option<usize>, // 0..slots.len() for slots, slots.len() for more btn
     pub tracking_mouse: bool,
+    pub last_dark: bool,
+    pub use_system_accent: bool,
+    pub last_accent_rgb: (u8, u8, u8),
+    pub has_rendered: bool,
     pub on_open_all: Rc<dyn Fn()>,
+    #[allow(dead_code)]
     pub on_refresh: Rc<dyn Fn()>,
     pub dock_rect_screen: RECT,
 }
@@ -82,6 +88,10 @@ impl DockWindow {
                 has_more: false,
                 hover_idx: None,
                 tracking_mouse: false,
+                last_dark: false,
+                use_system_accent: true,
+                last_accent_rgb: (0, 0, 0),
+                has_rendered: false,
                 on_open_all,
                 on_refresh,
                 dock_rect_screen: RECT::default(),
@@ -111,9 +121,10 @@ impl DockWindow {
     }
 
     pub fn update_devices(&self, devices: &[DeviceBattery], cfg: &AppConfig) {
+        // Dock 栏目仅展示当前活跃（在线）的外设
         let filtered: Vec<DeviceBattery> = devices
             .iter()
-            .filter(|d| !cfg.hide_sleeping || d.online || d.percentage.is_some())
+            .filter(|d| d.online)
             .cloned()
             .collect();
 
@@ -145,11 +156,35 @@ impl DockWindow {
             slots.truncate(4);
         }
 
+        let dark = is_system_dark_taskbar();
+        let accent_rgb = if cfg.use_system_accent {
+            let c = get_system_accent_color(dark);
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        } else {
+            (0, 0, 0)
+        };
         {
             let mut st = self.state.borrow_mut();
+            if st.has_rendered
+                && st.slots == slots
+                && st.has_more == has_more
+                && st.last_dark == dark
+                && st.use_system_accent == cfg.use_system_accent
+                && st.last_accent_rgb == accent_rgb
+            {
+                return;
+            }
             st.slots = slots;
             st.total_devices = total_devices;
             st.has_more = has_more;
+            st.last_dark = dark;
+            st.use_system_accent = cfg.use_system_accent;
+            st.last_accent_rgb = accent_rgb;
+            st.has_rendered = true;
         }
         self.render_and_position();
     }
@@ -366,9 +401,14 @@ impl DockWindow {
                 let low_warn = slot
                     .items
                     .iter()
-                    .any(|d| d.online && !d.charging && d.percentage.map(|p| p <= 20).unwrap_or(false));
+                    .any(|d| d.online && d.percentage.map(|p| p <= 15).unwrap_or(false));
                 if low_warn {
-                    if let Ok(warn_brush) = rt.CreateSolidColorBrush(&rgba(255, 153, 164, 1.0), None) {
+                    let warn_col = if dark {
+                        rgba(255, 153, 164, 1.0)
+                    } else {
+                        rgba(196, 43, 28, 1.0)
+                    };
+                    if let Ok(warn_brush) = rt.CreateSolidColorBrush(&warn_col, None) {
                         draw_text(rt, &st.d2d.text_13_bold, &pct_text, pct_rect, &warn_brush, 0);
                     }
                 } else {
@@ -388,7 +428,13 @@ impl DockWindow {
                     );
                     if let Some(pct) = dev.percentage {
                         let fill_w = (line_w * (pct as f32 / 100.0)).max(3.0);
-                        let col = battery_accent_color(Some(pct), dev.charging, dev.online, dark);
+                        let col = battery_accent_color(
+                            Some(pct),
+                            dev.charging,
+                            dev.online,
+                            dark,
+                            st.use_system_accent,
+                        );
                         if let Ok(acc_brush) = rt.CreateSolidColorBrush(&col, None) {
                             fill_rounded(
                                 rt,
@@ -529,23 +575,13 @@ unsafe extern "system" fn dock_wnd_proc(
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let scale = get_window_dpi_scale(hwnd);
-            let (hit, on_all, on_ref) = {
+            let (hit, on_all) = {
                 let st = state_rc.borrow();
                 let rel_x = pt.x - st.dock_rect_screen.left;
-                (
-                    hit_test_slot(&st, rel_x, scale),
-                    st.on_open_all.clone(),
-                    st.on_refresh.clone(),
-                )
+                (hit_test_slot(&st, rel_x, scale), st.on_open_all.clone())
             };
-            if let Some(idx) = hit {
-                let len = state_rc.borrow().slots.len();
-                if idx == len {
-                    on_all();
-                } else {
-                    on_ref();
-                    on_all();
-                }
+            if hit.is_some() {
+                on_all();
             }
             LRESULT(0)
         }

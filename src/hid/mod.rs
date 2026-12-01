@@ -4,7 +4,7 @@ pub mod logitech;
 pub mod pnp_battery;
 pub mod razer;
 
-use crate::config::DeviceBattery;
+use crate::config::{DeviceBattery, DeviceCategory};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::core::PCWSTR;
@@ -272,48 +272,217 @@ pub fn write_and_read_overlapped(
     }
 }
 
-pub fn collect_all_batteries(prev: &[DeviceBattery]) -> Vec<DeviceBattery> {
-    let prev_map: HashMap<&str, &DeviceBattery> =
+fn device_priority(dev: &DeviceBattery) -> (u8, u8, u8) {
+    (
+        u8::from(dev.online),
+        u8::from(dev.connection.contains("有线")),
+        u8::from(dev.percentage.is_some()),
+    )
+}
+
+pub(crate) fn merge_and_dedupe_devices(
+    mut raw: Vec<DeviceBattery>,
+    prev: &[DeviceBattery],
+) -> Vec<DeviceBattery> {
+    let has_online_logi_mouse = raw.iter().any(|d| {
+        d.online
+            && d.category == DeviceCategory::Mouse
+            && d.id.starts_with("logi_")
+            && !d.id.ends_with("_standby")
+    });
+
+    if !has_online_logi_mouse {
+        if let Some(old_logi) = prev.iter().find(|old| {
+            old.id.starts_with("logi_")
+                && !old.id.ends_with("_standby")
+                && old.category == DeviceCategory::Mouse
+        }) {
+            for dev in &mut raw {
+                if dev.id.starts_with("logi_")
+                    && dev.id.ends_with("_standby")
+                    && dev.category == DeviceCategory::Mouse
+                {
+                    dev.id = old_logi.id.clone();
+                    dev.name = old_logi.name.clone();
+                    dev.percentage = old_logi.percentage;
+                    dev.online = false;
+                    dev.charging = false;
+                    dev.connection = "2.4G 无线".to_string();
+                }
+            }
+        }
+    }
+
+    let mut devices: Vec<DeviceBattery> = Vec::new();
+    let mut key_to_idx: HashMap<(DeviceCategory, String), usize> = HashMap::new();
+
+    for dev in raw {
+        let norm_name = dev.name.trim().to_lowercase();
+        let key = (dev.category, norm_name);
+        if let Some(&idx) = key_to_idx.get(&key) {
+            let existing = &mut devices[idx];
+            if device_priority(&dev) > device_priority(existing) {
+                let mut winner = dev;
+                if winner.percentage.is_none() {
+                    winner.percentage = existing.percentage;
+                }
+                *existing = winner;
+            } else if existing.percentage.is_none() && dev.percentage.is_some() {
+                existing.percentage = dev.percentage;
+            }
+        } else {
+            let idx = devices.len();
+            key_to_idx.insert(key, idx);
+            devices.push(dev);
+        }
+    }
+
+    let prev_by_id: HashMap<&str, &DeviceBattery> =
         prev.iter().map(|d| (d.id.as_str(), d)).collect();
+    let prev_by_key: HashMap<(DeviceCategory, String), &DeviceBattery> = prev
+        .iter()
+        .map(|d| ((d.category, d.name.trim().to_lowercase()), d))
+        .collect();
 
-    let hids = enumerate_hid_devices();
-    let mut devices = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-
-    for d in razer::probe_razer(&hids) {
-        if seen_ids.insert(d.id.clone()) {
-            devices.push(d);
-        }
-    }
-    for d in logitech::probe_logitech(&hids) {
-        if seen_ids.insert(d.id.clone()) {
-            devices.push(d);
-        }
-    }
-    for d in hyperx::probe_hyperx(&hids) {
-        if seen_ids.insert(d.id.clone()) {
-            devices.push(d);
-        }
-    }
-    for d in gamepad::probe_gamepads(&hids) {
-        if seen_ids.insert(d.id.clone()) {
-            devices.push(d);
-        }
-    }
-    for d in pnp_battery::probe_pnp_batteries() {
-        if seen_ids.insert(d.id.clone()) {
-            devices.push(d);
-        }
-    }
-
-    // 若设备当前休眠（online=false 且 percentage=None），沿用上一次已知电量以便参考
     for dev in &mut devices {
-        if !dev.online && dev.percentage.is_none() {
-            if let Some(old) = prev_map.get(dev.id.as_str()) {
-                dev.percentage = old.percentage;
+        if !dev.online {
+            dev.charging = false;
+            if dev.percentage.is_none() {
+                let norm_name = dev.name.trim().to_lowercase();
+                if let Some(old) = prev_by_id
+                    .get(dev.id.as_str())
+                    .or_else(|| prev_by_key.get(&(dev.category, norm_name)))
+                {
+                    dev.percentage = old.percentage;
+                }
             }
         }
     }
 
     devices
+}
+
+pub fn collect_all_batteries(prev: &[DeviceBattery]) -> Vec<DeviceBattery> {
+    let hids = enumerate_hid_devices();
+    let mut raw = Vec::new();
+
+    raw.extend(razer::probe_razer(&hids));
+    raw.extend(logitech::probe_logitech(&hids));
+    raw.extend(hyperx::probe_hyperx(&hids));
+    raw.extend(gamepad::probe_gamepads(&hids));
+    raw.extend(pnp_battery::probe_pnp_batteries());
+
+    merge_and_dedupe_devices(raw, prev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(
+        id: &str,
+        name: &str,
+        category: DeviceCategory,
+        percentage: Option<u8>,
+        charging: bool,
+        online: bool,
+        connection: &str,
+    ) -> DeviceBattery {
+        DeviceBattery {
+            id: id.to_string(),
+            name: name.to_string(),
+            category,
+            percentage,
+            charging,
+            online,
+            connection: connection.to_string(),
+        }
+    }
+
+    #[test]
+    fn dedupe_keeps_online_and_wired_over_offline_or_wireless() {
+        let raw = vec![
+            dev(
+                "razer_00C1",
+                "Razer Viper V3 Pro",
+                DeviceCategory::Mouse,
+                None,
+                false,
+                false,
+                "2.4G 无线",
+            ),
+            dev(
+                "razer_00C0",
+                "Razer Viper V3 Pro",
+                DeviceCategory::Mouse,
+                Some(95),
+                true,
+                true,
+                "USB 有线",
+            ),
+        ];
+        let res = merge_and_dedupe_devices(raw, &[]);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "razer_00C0");
+        assert!(res[0].online);
+        assert_eq!(res[0].connection, "USB 有线");
+        assert_eq!(res[0].percentage, Some(95));
+    }
+
+    #[test]
+    fn logitech_standby_adopts_previous_wired_name_and_battery() {
+        let prev = vec![dev(
+            "logi_pro x wireless",
+            "PRO X Wireless",
+            DeviceCategory::Mouse,
+            Some(88),
+            true,
+            true,
+            "USB 有线",
+        )];
+        let raw = vec![dev(
+            "logi_C547_standby",
+            "Logitech G Mouse",
+            DeviceCategory::Mouse,
+            None,
+            false,
+            false,
+            "2.4G 无线",
+        )];
+        let res = merge_and_dedupe_devices(raw, &prev);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "logi_pro x wireless");
+        assert_eq!(res[0].name, "PRO X Wireless");
+        assert_eq!(res[0].percentage, Some(88));
+        assert!(!res[0].online);
+        assert!(!res[0].charging);
+        assert_eq!(res[0].connection, "2.4G 无线");
+    }
+
+    #[test]
+    fn offline_device_clears_charging_and_restores_last_percentage() {
+        let prev = vec![dev(
+            "bt_vivo TWS Air3 Pro",
+            "vivo TWS Air3 Pro",
+            DeviceCategory::Headset,
+            Some(70),
+            false,
+            true,
+            "蓝牙",
+        )];
+        let raw = vec![dev(
+            "bt_vivo TWS Air3 Pro",
+            "vivo TWS Air3 Pro",
+            DeviceCategory::Headset,
+            None,
+            true,
+            false,
+            "蓝牙",
+        )];
+        let res = merge_and_dedupe_devices(raw, &prev);
+        assert_eq!(res.len(), 1);
+        assert!(!res[0].online);
+        assert!(!res[0].charging);
+        assert_eq!(res[0].percentage, Some(70));
+    }
 }

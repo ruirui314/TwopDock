@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+};
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 pub fn debug_log(s: &str) {
@@ -145,26 +147,111 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-pub fn battery_accent_color(pct: Option<u8>, charging: bool, online: bool, dark: bool) -> D2D1_COLOR_F {
-    if !online && pct.is_none() {
-        return if dark {
-            rgba(255, 255, 255, 0.25)
-        } else {
-            rgba(0, 0, 0, 0.25)
-        };
-    }
-    if charging {
-        return rgba(252, 225, 0, 1.0); // Win11 琥珀黄
-    }
-    if let Some(p) = pct {
-        if p <= 20 {
-            return rgba(255, 153, 164, 1.0); // Win11 警示红
+pub fn get_system_accent_color(dark: bool) -> D2D1_COLOR_F {
+    unsafe {
+        // 1. 优先读取 Win10/11 AccentPalette（32 字节调色板，含深浅主题对应色阶）
+        let sub_accent = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent");
+        let val_palette = to_wide("AccentPalette");
+        let mut palette = [0u8; 32];
+        let mut p_size = palette.len() as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_accent.as_ptr()),
+            PCWSTR(val_palette.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr() as *mut c_void),
+            Some(&mut p_size),
+        )
+        .is_ok()
+            && p_size >= 20
+        {
+            let idx = if dark { 4 } else { 16 };
+            return rgba(palette[idx], palette[idx + 1], palette[idx + 2], 1.0);
+        }
+
+        // 2. 回退读取 AccentColorMenu / DWM AccentColor (DWORD: 0xAABBGGRR)
+        for (sub_path, val_name) in [
+            ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", "AccentColorMenu"),
+            ("Software\\Microsoft\\Windows\\DWM", "AccentColor"),
+        ] {
+            let sub = to_wide(sub_path);
+            let val = to_wide(val_name);
+            let mut abgr: u32 = 0;
+            let mut size: u32 = 4;
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub.as_ptr()),
+                PCWSTR(val.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut abgr as *mut u32 as *mut c_void),
+                Some(&mut size),
+            )
+            .is_ok()
+            {
+                let r = (abgr & 0xFF) as u8;
+                let g = ((abgr >> 8) & 0xFF) as u8;
+                let b = ((abgr >> 16) & 0xFF) as u8;
+                return rgba(r, g, b, 1.0);
+            }
         }
     }
+
     if dark {
-        rgba(96, 205, 255, 1.0) // Win11 Dark Accent #60CDFF
+        rgba(96, 205, 255, 1.0)
     } else {
-        rgba(0, 103, 192, 1.0) // Win11 Light Accent #0067C0
+        rgba(0, 103, 192, 1.0)
+    }
+}
+
+pub fn accent_foreground_color(accent: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let luminance = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
+    if luminance >= 0.58 {
+        rgba(0, 0, 0, 0.92)
+    } else {
+        rgba(255, 255, 255, 0.96)
+    }
+}
+
+pub fn battery_accent_color(
+    pct: Option<u8>,
+    _charging: bool,
+    online: bool,
+    dark: bool,
+    use_system_accent: bool,
+) -> D2D1_COLOR_F {
+    // 离线设备统一使用无彩色深灰/近黑，不以颜色区分电量
+    if !online {
+        return if dark {
+            rgba(110, 110, 110, 0.90)
+        } else {
+            rgba(58, 58, 58, 0.88)
+        };
+    }
+    if let Some(p) = pct {
+        if p <= 15 {
+            return if dark {
+                rgba(255, 153, 164, 1.0) // 极低电量警示红 #FF99A4
+            } else {
+                rgba(196, 43, 28, 1.0) // 极低电量警示红 #C42B1C
+            };
+        }
+        if p <= 30 {
+            return if dark {
+                rgba(252, 225, 0, 1.0) // 较低电量提示黄 #FCE100
+            } else {
+                rgba(217, 119, 6, 1.0) // 较低电量提示黄 #D97706
+            };
+        }
+    }
+    // 电量充足 (> 30%)：开启系统主题色时跟随 Windows 主题色，否则显示绿色
+    if use_system_accent {
+        get_system_accent_color(dark)
+    } else if dark {
+        rgba(108, 203, 95, 1.0) // Win11 健康绿 #6CCB5F
+    } else {
+        rgba(15, 123, 15, 1.0) // Win11 健康绿 #0F7B0F
     }
 }
 
@@ -572,6 +659,78 @@ pub fn draw_chevron_up(
     }
 }
 
+pub fn draw_gear_icon(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        let inner = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: 1.9,
+            radiusY: 1.9,
+        };
+        let outer = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: 4.2,
+            radiusY: 4.2,
+        };
+        rt.DrawEllipse(&inner, brush, 1.2, None);
+        rt.DrawEllipse(&outer, brush, 1.2, None);
+        for i in 0..8 {
+            let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let cos = ang.cos();
+            let sin = ang.sin();
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + 4.3 * cos,
+                    y: cy + 4.3 * sin,
+                },
+                D2D_POINT_2F {
+                    x: cx + 6.0 * cos,
+                    y: cy + 6.0 * sin,
+                },
+                brush,
+                1.5,
+                None,
+            );
+        }
+    }
+}
+
+pub fn draw_back_icon(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        rt.DrawLine(
+            D2D_POINT_2F { x: cx - 4.5, y: cy },
+            D2D_POINT_2F { x: cx + 4.5, y: cy },
+            brush,
+            1.35,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x: cx - 4.5, y: cy },
+            D2D_POINT_2F { x: cx - 1.0, y: cy - 3.5 },
+            brush,
+            1.35,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x: cx - 4.5, y: cy },
+            D2D_POINT_2F { x: cx - 1.0, y: cy + 3.5 },
+            brush,
+            1.35,
+            None,
+        );
+    }
+}
+
+#[allow(dead_code)]
 pub fn draw_refresh_icon(
     rt: &ID2D1RenderTarget,
     cx: f32,
@@ -779,6 +938,91 @@ pub fn enable_win11_acrylic_round(hwnd: HWND, dark: bool) {
                     cb_data: std::mem::size_of::<AccentPolicy>(),
                 };
                 let _ = set_wca(hwnd, &mut data);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> bool {
+        (a.r - b.r).abs() < 1e-4
+            && (a.g - b.g).abs() < 1e-4
+            && (a.b - b.b).abs() < 1e-4
+            && (a.a - b.a).abs() < 1e-4
+    }
+
+    #[test]
+    fn offline_devices_always_use_neutral_dark_grey() {
+        for pct in [None, Some(5), Some(50), Some(100)] {
+            for charging in [false, true] {
+                for use_accent in [false, true] {
+                    assert!(approx_eq(
+                        battery_accent_color(pct, charging, false, false, use_accent),
+                        rgba(58, 58, 58, 0.88)
+                    ));
+                    assert!(approx_eq(
+                        battery_accent_color(pct, charging, false, true, use_accent),
+                        rgba(110, 110, 110, 0.90)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn online_battery_colors_distinguish_healthy_low_and_critical() {
+        // 充足电量 (>30%，关闭系统主题色) -> 绿色
+        for (pct, charging) in [(31, false), (70, false), (100, false), (55, true), (100, true)] {
+            assert!(approx_eq(
+                battery_accent_color(Some(pct), charging, true, false, false),
+                rgba(15, 123, 15, 1.0)
+            ));
+            assert!(approx_eq(
+                battery_accent_color(Some(pct), charging, true, true, false),
+                rgba(108, 203, 95, 1.0)
+            ));
+        }
+
+        // 充足电量 (>30%，开启系统主题色) -> 跟随 Windows 系统主题色
+        for (pct, charging) in [(31, false), (70, false), (100, true)] {
+            assert!(approx_eq(
+                battery_accent_color(Some(pct), charging, true, false, true),
+                get_system_accent_color(false)
+            ));
+            assert!(approx_eq(
+                battery_accent_color(Some(pct), charging, true, true, true),
+                get_system_accent_color(true)
+            ));
+        }
+
+        // 较低电量 (16..=30%) -> 琥珀黄
+        for (pct, charging) in [(16, false), (30, false), (25, true)] {
+            for use_accent in [false, true] {
+                assert!(approx_eq(
+                    battery_accent_color(Some(pct), charging, true, false, use_accent),
+                    rgba(217, 119, 6, 1.0)
+                ));
+                assert!(approx_eq(
+                    battery_accent_color(Some(pct), charging, true, true, use_accent),
+                    rgba(252, 225, 0, 1.0)
+                ));
+            }
+        }
+
+        // 极低电量 (<=15%) -> 警示红
+        for (pct, charging) in [(0, false), (15, false), (10, true)] {
+            for use_accent in [false, true] {
+                assert!(approx_eq(
+                    battery_accent_color(Some(pct), charging, true, false, use_accent),
+                    rgba(196, 43, 28, 1.0)
+                ));
+                assert!(approx_eq(
+                    battery_accent_color(Some(pct), charging, true, true, use_accent),
+                    rgba(255, 153, 164, 1.0)
+                ));
             }
         }
     }
