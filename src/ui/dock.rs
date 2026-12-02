@@ -1,7 +1,8 @@
 use crate::config::{AppConfig, DeviceBattery, DeviceCategory};
 use crate::ui::d2d::{
-    battery_accent_color, draw_category_icon, draw_chevron_up, draw_text, fill_rounded,
-    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, rgba, D2dResources,
+    battery_accent_color, draw_category_icon, draw_chevron_up, draw_text,
+    enable_win11_acrylic_round, fill_rounded, get_system_accent_color, get_window_dpi_scale,
+    is_system_dark_taskbar, measure_text_width, paint_d2d_to_hwnd, rgba, D2dResources,
     LayeredSurface,
 };
 use std::cell::RefCell;
@@ -9,28 +10,231 @@ use std::rc::Rc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, FindWindowW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOWNOACTIVATE, WM_CREATE, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CREATE, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_TOOLTIP_DELAY: usize = 3001;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct DockSlot {
     pub category: DeviceCategory,
     pub items: Vec<DeviceBattery>,
+}
+
+pub fn build_tooltip_lines(slot: &DockSlot) -> Vec<String> {
+    slot.items
+        .iter()
+        .map(|dev| match dev.percentage {
+            Some(p) => format!("{} {}%", dev.name, p),
+            None => format!("{} --%", dev.name),
+        })
+        .collect()
+}
+
+struct TooltipState {
+    d2d: Rc<D2dResources>,
+    lines: Vec<String>,
+    dark: bool,
+}
+
+struct DockTooltip {
+    hwnd: HWND,
+    state: Rc<RefCell<TooltipState>>,
+}
+
+impl DockTooltip {
+    fn new(d2d: Rc<D2dResources>) -> windows::core::Result<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let class_name = to_wide("BatteryDockSlotTooltip");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(tooltip_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let state = Rc::new(RefCell::new(TooltipState {
+                d2d,
+                lines: Vec::new(),
+                dark: is_system_dark_taskbar(),
+            }));
+            let ptr = Rc::into_raw(state.clone());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                8,
+                600,
+                160,
+                32,
+                None,
+                None,
+                hinstance,
+                Some(ptr as *const _),
+            )?;
+            enable_win11_acrylic_round(hwnd, is_system_dark_taskbar());
+            Ok(Self { hwnd, state })
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    fn hide(&self) {
+        unsafe {
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn show_for_slot(
+        &self,
+        slot_left_px: i32,
+        slot_w_px: i32,
+        dock_top_px: i32,
+        dock_hwnd: HWND,
+        lines: Vec<String>,
+        dark: bool,
+    ) {
+        if lines.is_empty() {
+            self.hide();
+            return;
+        }
+        let scale = get_window_dpi_scale(self.hwnd);
+        let pad_x = 10.0_f32;
+        let pad_y = 6.0_f32;
+        let line_h = 20.0_f32;
+        let (w_dip, h_dip) = {
+            let mut st = self.state.borrow_mut();
+            st.lines = lines;
+            st.dark = dark;
+            let max_w = st
+                .lines
+                .iter()
+                .map(|line| measure_text_width(&st.d2d, &st.d2d.text_12, line, 280.0))
+                .fold(0.0_f32, f32::max);
+            let w = (max_w + pad_x * 2.0).ceil().clamp(64.0, 304.0);
+            let h = (pad_y * 2.0 + (st.lines.len() as f32) * line_h).ceil();
+            (w, h)
+        };
+
+        let px_w = (w_dip * scale).ceil() as i32;
+        let px_h = (h_dip * scale).ceil() as i32;
+        let center_x = slot_left_px + slot_w_px / 2;
+        let mut dst_x = center_x - px_w / 2;
+        let mut dst_y = dock_top_px - px_h - (8.0 * scale) as i32;
+
+        unsafe {
+            let mon = MonitorFromWindow(dock_hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let min_x = mi.rcMonitor.left + 8;
+                let max_x = (mi.rcMonitor.right - px_w - 8).max(min_x);
+                dst_x = dst_x.clamp(min_x, max_x);
+                dst_y = dst_y.max(mi.rcMonitor.top + 8);
+            } else {
+                dst_x = dst_x.max(8);
+                dst_y = dst_y.max(8);
+            }
+
+            enable_win11_acrylic_round(self.hwnd, dark);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                dst_x,
+                dst_y,
+                px_w,
+                px_h,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+}
+
+unsafe extern "system" fn tooltip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return LRESULT(0);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TooltipState>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state_rc = &*ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let (d2d, lines, dark) = {
+                let st = state_rc.borrow();
+                (st.d2d.clone(), st.lines.clone(), st.dark)
+            };
+            paint_d2d_to_hwnd(hwnd, &d2d, |rt, w_dip, _h_dip| {
+                let text_col = if dark {
+                    rgba(243, 243, 243, 0.95)
+                } else {
+                    rgba(24, 24, 24, 0.95)
+                };
+                let Ok(txt_b) = rt.CreateSolidColorBrush(&text_col, None) else { return; };
+
+                let pad_x = 10.0_f32;
+                let line_h = 20.0_f32;
+                let mut y = 6.0_f32;
+                for line in &lines {
+                    draw_text(
+                        rt,
+                        &d2d.text_12,
+                        line,
+                        D2D_RECT_F {
+                            left: pad_x,
+                            top: y,
+                            right: w_dip - pad_x,
+                            bottom: y + line_h,
+                        },
+                        &txt_b,
+                        0,
+                    );
+                    y += line_h;
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 pub struct DockState {
@@ -48,7 +252,54 @@ pub struct DockState {
     pub on_open_all: Rc<dyn Fn()>,
     #[allow(dead_code)]
     pub on_refresh: Rc<dyn Fn()>,
+    pub is_flyout_open: Rc<dyn Fn() -> bool>,
+    tooltip: DockTooltip,
     pub dock_rect_screen: RECT,
+}
+
+fn slot_screen_rect(st: &DockState, idx: usize, scale: f32) -> Option<(i32, i32)> {
+    let slot_w = 96.0_f32;
+    let gap = 4.0_f32;
+    let pad_x = 4.0_f32;
+    if idx < st.slots.len() {
+        let left_dip = pad_x + (idx as f32) * (slot_w + gap);
+        return Some((
+            st.dock_rect_screen.left + (left_dip * scale).round() as i32,
+            (slot_w * scale).round() as i32,
+        ));
+    }
+    if st.has_more && idx == st.slots.len() {
+        let left_dip = pad_x + (st.slots.len() as f32) * (slot_w + gap);
+        return Some((
+            st.dock_rect_screen.left + (left_dip * scale).round() as i32,
+            (28.0 * scale).round() as i32,
+        ));
+    }
+    None
+}
+
+fn sync_tooltip_for_hover(st: &DockState, idx: usize) {
+    let scale = get_window_dpi_scale(st.hwnd);
+    let Some((slot_left, slot_w)) = slot_screen_rect(st, idx, scale) else {
+        st.tooltip.hide();
+        return;
+    };
+    let lines = if idx < st.slots.len() {
+        build_tooltip_lines(&st.slots[idx])
+    } else if st.has_more && idx == st.slots.len() {
+        vec![format!("查看全部 {} 个设备", st.total_devices)]
+    } else {
+        st.tooltip.hide();
+        return;
+    };
+    st.tooltip.show_for_slot(
+        slot_left,
+        slot_w,
+        st.dock_rect_screen.top,
+        st.hwnd,
+        lines,
+        st.last_dark,
+    );
 }
 
 pub struct DockWindow {
@@ -65,6 +316,7 @@ impl DockWindow {
         d2d: Rc<D2dResources>,
         on_open_all: Rc<dyn Fn()>,
         on_refresh: Rc<dyn Fn()>,
+        is_flyout_open: Rc<dyn Fn() -> bool>,
     ) -> windows::core::Result<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
@@ -80,6 +332,7 @@ impl DockWindow {
             };
             RegisterClassExW(&wc);
 
+            let tooltip = DockTooltip::new(d2d.clone())?;
             let state = Rc::new(RefCell::new(DockState {
                 hwnd: HWND::default(),
                 d2d,
@@ -94,6 +347,8 @@ impl DockWindow {
                 has_rendered: false,
                 on_open_all,
                 on_refresh,
+                is_flyout_open,
+                tooltip,
                 dock_rect_screen: RECT::default(),
             }));
 
@@ -187,6 +442,21 @@ impl DockWindow {
             st.has_rendered = true;
         }
         self.render_and_position();
+        let (tip_visible, hover_idx, is_open_cb) = {
+            let st = self.state.borrow();
+            (
+                st.tooltip.is_visible(),
+                st.hover_idx,
+                st.is_flyout_open.clone(),
+            )
+        };
+        if tip_visible {
+            if let Some(idx) = hover_idx.filter(|_| !is_open_cb()) {
+                sync_tooltip_for_hover(&self.state.borrow(), idx);
+            } else {
+                self.state.borrow().tooltip.hide();
+            }
+        }
     }
 
     pub fn tick_visibility_and_position(&self) {
@@ -519,7 +789,7 @@ unsafe extern "system" fn dock_wnd_proc(
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let scale = get_window_dpi_scale(hwnd);
-            let changed = {
+            let (changed, hit_now, is_open_cb, tip_visible) = {
                 let mut st = state_rc.borrow_mut();
                 if !st.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -533,12 +803,11 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 let rel_x = pt.x - st.dock_rect_screen.left;
                 let hit = hit_test_slot(&st, rel_x, scale);
-                if hit != st.hover_idx {
+                let ch = hit != st.hover_idx;
+                if ch {
                     st.hover_idx = hit;
-                    true
-                } else {
-                    false
                 }
+                (ch, hit, st.is_flyout_open.clone(), st.tooltip.is_visible())
             };
             if changed {
                 let dummy = DockWindow {
@@ -547,10 +816,41 @@ unsafe extern "system" fn dock_wnd_proc(
                 };
                 dummy.render_and_position();
                 std::mem::forget(dummy.state);
+
+                if is_open_cb() || hit_now.is_none() {
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+                    state_rc.borrow().tooltip.hide();
+                } else if let Some(idx) = hit_now {
+                    if tip_visible {
+                        sync_tooltip_for_hover(&state_rc.borrow(), idx);
+                    } else {
+                        let _ = SetTimer(hwnd, TIMER_TOOLTIP_DELAY, 220, None);
+                    }
+                }
+            } else if tip_visible && is_open_cb() {
+                let _ = KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+                state_rc.borrow().tooltip.hide();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_TOOLTIP_DELAY {
+                let _ = KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+                let (hover_idx, is_open_cb) = {
+                    let st = state_rc.borrow();
+                    (st.hover_idx, st.is_flyout_open.clone())
+                };
+                if let Some(idx) = hover_idx {
+                    if !is_open_cb() {
+                        sync_tooltip_for_hover(&state_rc.borrow(), idx);
+                    }
+                }
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            let _ = KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+            state_rc.borrow().tooltip.hide();
             let changed = {
                 let mut st = state_rc.borrow_mut();
                 st.tracking_mouse = false;
@@ -572,6 +872,8 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let _ = KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+            state_rc.borrow().tooltip.hide();
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let scale = get_window_dpi_scale(hwnd);
@@ -586,5 +888,51 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dev(name: &str, percentage: Option<u8>, charging: bool, online: bool) -> DeviceBattery {
+        DeviceBattery {
+            id: name.to_string(),
+            name: name.to_string(),
+            category: DeviceCategory::Mouse,
+            percentage,
+            charging,
+            online,
+            connection: "2.4G".to_string(),
+        }
+    }
+
+    #[test]
+    fn build_tooltip_lines_formats_plain_name_and_percentage_only() {
+        let single_charging = DockSlot {
+            category: DeviceCategory::Mouse,
+            items: vec![make_dev("Razer Viper V3 Pro", Some(86), true, true)],
+        };
+        assert_eq!(
+            build_tooltip_lines(&single_charging),
+            vec!["Razer Viper V3 Pro 86%".to_string()]
+        );
+
+        let merged = DockSlot {
+            category: DeviceCategory::Mouse,
+            items: vec![
+                make_dev("Razer Viper V3 Pro", Some(86), false, true),
+                make_dev("G Pro X Superlight", Some(48), true, true),
+                make_dev("Unknown Mouse", None, false, true),
+            ],
+        };
+        assert_eq!(
+            build_tooltip_lines(&merged),
+            vec![
+                "Razer Viper V3 Pro 86%".to_string(),
+                "G Pro X Superlight 48%".to_string(),
+                "Unknown Mouse --%".to_string(),
+            ]
+        );
     }
 }

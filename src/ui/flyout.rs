@@ -2,20 +2,15 @@ use crate::config::{is_autostart_enabled, set_autostart_enabled, AppConfig, Devi
 use crate::ui::d2d::{
     accent_foreground_color, battery_accent_color, draw_back_icon, draw_category_icon,
     draw_connection_icon, draw_gear_icon, draw_text, enable_win11_acrylic_round, fill_rounded,
-    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, rgba, D2dResources,
+    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, paint_d2d_to_hwnd,
+    rgba, D2dResources,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::core::{Interface, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
-};
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1RenderTarget, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE,
-};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -33,51 +28,6 @@ const TIMER_REFRESH_ANIM: usize = 2001;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn paint_d2d_to_hwnd<F>(hwnd: HWND, d2d: &D2dResources, f: F)
-where
-    F: FnOnce(&ID2D1RenderTarget, f32, f32),
-{
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-        let scale = get_window_dpi_scale(hwnd);
-        let w_dip = (rc.right - rc.left) as f32 / scale;
-        let h_dip = (rc.bottom - rc.top) as f32 / scale;
-
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0 * scale,
-            dpiY: 96.0 * scale,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: Default::default(),
-        };
-
-        if let Ok(dc_rt) = d2d.factory.CreateDCRenderTarget(&props) {
-            if dc_rt.BindDC(hdc, &rc).is_ok() {
-                if let Ok(rt) = dc_rt.cast::<ID2D1RenderTarget>() {
-                    rt.BeginDraw();
-                    // 全透明清屏，让 Win11 DWM 原生 Acrylic 磨砂背景直接透出！
-                    rt.Clear(Some(&D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }));
-                    f(&rt, w_dip, h_dip);
-                    let _ = rt.EndDraw(None, None);
-                }
-            }
-        }
-        let _ = EndPaint(hwnd, &ps);
-    }
 }
 
 // ======================= 全部外设列表浮窗 (Win11 原生 Acrylic) =======================
@@ -359,6 +309,10 @@ impl AllDevicesFlyout {
             let _ = SetForegroundWindow(self.hwnd);
             start_refresh_hwnd(self.hwnd, &self.state);
         }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
     pub fn toggle(&self, dock_rect: RECT) {
@@ -1088,17 +1042,16 @@ impl TrayMenuFlyout {
             let px_h = (TRAY_MENU_H_DIP * scale).ceil() as i32;
 
             let taskbar_name = to_wide("Shell_TrayWnd");
-            let mut tray_top = pt.y;
             let mut screen_right = 1920;
             if let Ok(tray) = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null()) {
                 let mut trc = RECT::default();
                 if GetWindowRect(tray, &mut trc).is_ok() {
-                    tray_top = trc.top;
                     screen_right = trc.right;
                 }
             }
-            let dst_x = (pt.x - px_w / 2).clamp(8, screen_right - px_w - 8);
-            let dst_y = (tray_top - px_h - (8.0 * scale) as i32).max(8);
+            // 以鼠标点击位置作为菜单的最左下角，向右上方展开
+            let dst_x = pt.x.clamp(8, (screen_right - px_w - 8).max(8));
+            let dst_y = (pt.y - px_h).max(8);
 
             let _ = SetWindowPos(
                 self.hwnd,

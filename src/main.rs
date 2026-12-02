@@ -38,14 +38,15 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
-    GetMessageW, GetWindowLongPtrW, KillTimer, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterDeviceNotificationW, SetTimer, SetWindowLongPtrW, TranslateMessage,
-    UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
-    DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
-    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, GWLP_USERDATA, HICON, ICONINFO,
-    IDI_APPLICATION, MSG, WM_APP, WM_CREATE, WM_DEVICECHANGE, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadIconW, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
+    DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE,
+    DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE,
+    DEV_BROADCAST_DEVICEINTERFACE_W, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MSG, SM_CXSMICON, SM_CYSMICON, WM_APP, WM_CREATE, WM_DEVICECHANGE,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -66,75 +67,31 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn create_battery_tray_icon() -> Option<HICON> {
-    use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    };
-
-    let w = 16i32;
-    let h = 16i32;
+fn load_tray_icon() -> Option<HICON> {
     unsafe {
-        let hdc = CreateCompatibleDC(None);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbm_color) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(hdc);
-            return LoadIconW(None, IDI_APPLICATION).ok();
-        };
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
 
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-        pixels.fill(0);
-        let mut set_px = |x: i32, y: i32, r: u8, g: u8, b: u8, a: u8| {
-            if x >= 0 && x < w && y >= 0 && y < h {
-                pixels[(y * w + x) as usize] =
-                    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-            }
-        };
-
-        for x in 1..=12 {
-            set_px(x, 4, 243, 243, 243, 255);
-            set_px(x, 11, 243, 243, 243, 255);
-        }
-        for y in 4..=11 {
-            set_px(1, y, 243, 243, 243, 255);
-            set_px(12, y, 243, 243, 243, 255);
-        }
-        for y in 6..=9 {
-            set_px(13, y, 243, 243, 243, 255);
-            set_px(14, y, 243, 243, 243, 255);
-        }
-        for y in 6..=9 {
-            for x in 3..=9 {
-                set_px(x, y, 96, 205, 255, 255);
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            if let Ok(handle) =
+                LoadImageW(hinst, PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+            {
+                if !handle.is_invalid() {
+                    return Some(HICON(handle.0));
+                }
             }
         }
 
-        let mask_bits = [0u16; 16];
-        let hbm_mask = CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr() as *const _));
-        let ii = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
-        let icon = CreateIconIndirect(&ii).ok();
-        let _ = DeleteObject(hbm_color);
-        let _ = DeleteObject(hbm_mask);
-        let _ = DeleteDC(hdc);
-        icon.or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+        let tray_png = include_bytes!("../assets/tray_icon.png");
+        if let Ok(icon) =
+            CreateIconFromResourceEx(tray_png, true, 0x0003_0000, cx, cy, LR_DEFAULTCOLOR)
+        {
+            if !icon.is_invalid() {
+                return Some(icon);
+            }
+        }
+
+        LoadIconW(None, IDI_APPLICATION).ok()
     }
 }
 
@@ -304,8 +261,11 @@ fn main() {
         }
     });
 
+    let all_for_hover = all_flyout.clone();
+    let is_flyout_open: Rc<dyn Fn() -> bool> = Rc::new(move || all_for_hover.is_visible());
+
     let dock = Rc::new(
-        DockWindow::new(d2d.clone(), on_open_all, trigger_refresh).unwrap(),
+        DockWindow::new(d2d.clone(), on_open_all, trigger_refresh, is_flyout_open).unwrap(),
     );
     *dock_cell.borrow_mut() = Some(dock.clone());
     log_msg("dock ok");
@@ -335,7 +295,7 @@ fn main() {
         SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, ctrl_ptr as isize);
     }
 
-    let tray_icon = create_battery_tray_icon();
+    let tray_icon = load_tray_icon();
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -346,7 +306,7 @@ fn main() {
             hIcon: tray_icon.unwrap_or_default(),
             ..Default::default()
         };
-        let tip = to_wide("外设电量 Dock (左键设备列表 / 右键菜单)");
+        let tip = to_wide("TwopDock");
         let copy_len = tip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         let tray_ok = Shell_NotifyIconW(NIM_ADD, &nid);

@@ -16,17 +16,18 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
 };
-use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow, ULW_ALPHA};
 
 pub fn debug_log(s: &str) {
     use std::io::Write;
@@ -940,6 +941,68 @@ pub fn enable_win11_acrylic_round(hwnd: HWND, dark: bool) {
                 let _ = set_wca(hwnd, &mut data);
             }
         }
+    }
+}
+
+pub fn measure_text_width(
+    d2d: &D2dResources,
+    format: &IDWriteTextFormat,
+    text: &str,
+    max_width: f32,
+) -> f32 {
+    unsafe {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if let Ok(layout) = d2d.dwrite.CreateTextLayout(&wide, format, max_width, 32.0) {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                return metrics.widthIncludingTrailingWhitespace;
+            }
+        }
+        (text.chars().count() as f32) * 8.0
+    }
+}
+
+pub fn paint_d2d_to_hwnd<F>(hwnd: HWND, d2d: &D2dResources, f: F)
+where
+    F: FnOnce(&ID2D1RenderTarget, f32, f32),
+{
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let scale = get_window_dpi_scale(hwnd);
+        let w_dip = (rc.right - rc.left) as f32 / scale;
+        let h_dip = (rc.bottom - rc.top) as f32 / scale;
+
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: Default::default(),
+        };
+
+        if let Ok(dc_rt) = d2d.factory.CreateDCRenderTarget(&props) {
+            if dc_rt.BindDC(hdc, &rc).is_ok() {
+                if let Ok(rt) = dc_rt.cast::<ID2D1RenderTarget>() {
+                    rt.BeginDraw();
+                    rt.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    f(&rt, w_dip, h_dip);
+                    let _ = rt.EndDraw(None, None);
+                }
+            }
+        }
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 
