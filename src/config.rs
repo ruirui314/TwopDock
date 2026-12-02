@@ -82,9 +82,9 @@ pub enum BatteryBarStyle {
 pub struct AppConfig {
     /// 检测间隔（秒）：15, 30, 60, 120, 300
     pub poll_interval_secs: u64,
-    /// 同品类设备合并显示（底部细线上下堆叠）
+    /// 同品类设备合并显示
     pub merge_same_category: bool,
-    /// 电量充足时是否使用 Windows 系统主题色（默认开启）
+    /// 是否使用 Windows 系统主题色（默认开启；关闭时使用 Logo 皇家蓝）
     #[serde(default = "default_true")]
     pub use_system_accent: bool,
     /// 休眠/未开机设备是否隐藏（false = 半透明置灰显示）

@@ -1,9 +1,9 @@
 use crate::config::{unix_now_secs, AppConfig, BatteryBarStyle, DeviceBattery, DeviceCategory};
 use crate::ui::d2d::{
-    battery_accent_color, detect_taskbar_registry_flags, draw_category_icon, draw_chevron_up,
-    draw_text, enable_win11_acrylic_round, fill_rounded, get_system_accent_color,
-    get_window_dpi_scale, is_system_dark_taskbar, is_taskbar_hidden, measure_text_width,
-    paint_d2d_to_hwnd, rgba, D2dResources, LayeredSurface,
+    app_accent_color, battery_accent_color, detect_taskbar_registry_flags, draw_category_icon,
+    draw_chevron_up, draw_text, enable_win11_acrylic_round, fill_rounded, get_window_dpi_scale,
+    is_system_dark_taskbar, is_taskbar_hidden, measure_text_width, paint_d2d_to_hwnd, rgba,
+    D2dResources, LayeredSurface,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -614,7 +614,7 @@ impl DockWindow {
     }
 
     pub fn update_devices(&self, devices: &[DeviceBattery], cfg: &AppConfig) {
-        // Dock 栏目展示当前在线外设 + 24h 内短离线外设（在线设备优先排在前面）
+        // Dock 栏目展示当前在线设备 + 24h 内短离线设备（在线设备优先排在前面）
         let filtered = select_dock_devices(devices, unix_now_secs());
 
         let total_devices = filtered.len();
@@ -656,16 +656,12 @@ impl DockWindow {
         );
 
         let dark = is_system_dark_taskbar();
-        let accent_rgb = if cfg.use_system_accent {
-            let c = get_system_accent_color(dark);
-            (
-                (c.r * 255.0).round() as u8,
-                (c.g * 255.0).round() as u8,
-                (c.b * 255.0).round() as u8,
-            )
-        } else {
-            (0, 0, 0)
-        };
+        let c = app_accent_color(dark, cfg.use_system_accent);
+        let accent_rgb = (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        );
         {
             let mut st = self.state.borrow_mut();
             if st.has_rendered

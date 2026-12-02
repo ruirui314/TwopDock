@@ -285,6 +285,16 @@ pub fn accent_foreground_color(accent: D2D1_COLOR_F) -> D2D1_COLOR_F {
     }
 }
 
+pub fn app_accent_color(dark: bool, use_system_accent: bool) -> D2D1_COLOR_F {
+    if use_system_accent {
+        get_system_accent_color(dark)
+    } else if dark {
+        rgba(30, 112, 255, 1.0) // Logo 皇家蓝（深色模式适配 #1E70FF）
+    } else {
+        rgba(0, 88, 250, 1.0) // Logo 皇家蓝（#0058FA）
+    }
+}
+
 pub fn battery_accent_color(
     pct: Option<u8>,
     _charging: bool,
@@ -316,14 +326,8 @@ pub fn battery_accent_color(
             };
         }
     }
-    // 电量充足 (> 30%)：开启系统主题色时跟随 Windows 主题色，否则显示绿色
-    if use_system_accent {
-        get_system_accent_color(dark)
-    } else if dark {
-        rgba(108, 203, 95, 1.0) // Win11 健康绿 #6CCB5F
-    } else {
-        rgba(15, 123, 15, 1.0) // Win11 健康绿 #0F7B0F
-    }
+    // 电量充足 (> 30%)：跟随应用主题色（系统主题色或 Logo 皇家蓝）
+    app_accent_color(dark, use_system_accent)
 }
 
 pub struct LayeredSurface {
@@ -1131,16 +1135,29 @@ mod tests {
     }
 
     #[test]
+    fn app_accent_color_switches_between_system_accent_and_logo_royal_blue() {
+        let light_blue = app_accent_color(false, false);
+        let dark_blue = app_accent_color(true, false);
+        assert!(approx_eq(light_blue, rgba(0, 88, 250, 1.0)));
+        assert!(approx_eq(dark_blue, rgba(30, 112, 255, 1.0)));
+        assert!(approx_eq(accent_foreground_color(light_blue), rgba(255, 255, 255, 0.96)));
+        assert!(approx_eq(accent_foreground_color(dark_blue), rgba(255, 255, 255, 0.96)));
+
+        assert!(approx_eq(app_accent_color(false, true), get_system_accent_color(false)));
+        assert!(approx_eq(app_accent_color(true, true), get_system_accent_color(true)));
+    }
+
+    #[test]
     fn online_battery_colors_distinguish_healthy_low_and_critical() {
-        // 充足电量 (>30%，关闭系统主题色) -> 绿色
+        // 充足电量 (>30%，关闭系统主题色) -> Logo 皇家蓝
         for (pct, charging) in [(31, false), (70, false), (100, false), (55, true), (100, true)] {
             assert!(approx_eq(
                 battery_accent_color(Some(pct), charging, true, false, false),
-                rgba(15, 123, 15, 1.0)
+                app_accent_color(false, false)
             ));
             assert!(approx_eq(
                 battery_accent_color(Some(pct), charging, true, true, false),
-                rgba(108, 203, 95, 1.0)
+                app_accent_color(true, false)
             ));
         }
 

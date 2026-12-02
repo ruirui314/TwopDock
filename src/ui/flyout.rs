@@ -3,10 +3,10 @@ use crate::config::{
     BatteryBarStyle, DeviceBattery, DeviceCategory,
 };
 use crate::ui::d2d::{
-    accent_foreground_color, battery_accent_color, draw_back_icon, draw_category_icon,
-    draw_connection_icon, draw_gear_icon, draw_text, enable_win11_acrylic_round, fill_rounded,
-    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, is_taskbar_hidden,
-    paint_d2d_to_hwnd, rgba, stroke_rounded, D2dResources,
+    accent_foreground_color, app_accent_color, battery_accent_color, draw_back_icon,
+    draw_category_icon, draw_connection_icon, draw_gear_icon, draw_text,
+    enable_win11_acrylic_round, fill_rounded, get_window_dpi_scale, is_system_dark_taskbar,
+    is_taskbar_hidden, paint_d2d_to_hwnd, rgba, stroke_rounded, D2dResources,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -36,7 +36,7 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-// ======================= 全部外设列表浮窗 (Win11 原生 Acrylic) =======================
+// ======================= 全部设备列表浮窗 (Win11 原生 Acrylic) =======================
 
 const FLYOUT_W_DIP: f32 = 316.0;
 const HEADER_H_DIP: f32 = 38.0;
@@ -576,7 +576,7 @@ unsafe extern "system" fn all_wnd_proc(
 
                 if page == FlyoutPage::Settings {
                     let sl = SettingsLayout::compute(taskbar_hidden);
-                    let accent = get_system_accent_color(dark);
+                    let accent = app_accent_color(dark, cfg.use_system_accent);
                     let accent_fg = accent_foreground_color(accent);
                     let Ok(acc_b) = rt.CreateSolidColorBrush(&accent, None) else { return; };
                     let Ok(afg_b) = rt.CreateSolidColorBrush(&accent_fg, None) else { return; };
@@ -943,8 +943,8 @@ unsafe extern "system" fn all_wnd_proc(
                         fill_rounded(rt, kx, y + 8.0, kx + 12.0, y + 20.0, 6.0, knob_b);
                     };
 
-                    draw_toggle(sl.toggle_accent_y, "电量充足使用系统主题色", cfg.use_system_accent, true);
-                    draw_toggle(sl.toggle_merge_y, "同品类合并细线", cfg.merge_same_category, dock_enabled);
+                    draw_toggle(sl.toggle_accent_y, "使用系统主题色", cfg.use_system_accent, true);
+                    draw_toggle(sl.toggle_merge_y, "同品类设备合并", cfg.merge_same_category, dock_enabled);
                     draw_toggle(sl.toggle_autostart_y, "开机自动启动", autostart, true);
                     return;
                 }
@@ -1004,7 +1004,7 @@ unsafe extern "system" fn all_wnd_proc(
                     draw_text(
                         rt,
                         &d2d.text_12,
-                        "未检测到无线外设",
+                        "未检测到设备",
                         D2D_RECT_F {
                             left: 14.0,
                             top: layout.online_y + 2.0,
@@ -1082,7 +1082,7 @@ unsafe extern "system" fn all_wnd_proc(
                     draw_text(
                         rt,
                         &d2d.text_12,
-                        "暂无活跃外设",
+                        "暂无活跃设备",
                         D2D_RECT_F {
                             left: 14.0,
                             top: y + 2.0,
