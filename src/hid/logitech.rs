@@ -1,6 +1,7 @@
 use crate::config::{DeviceBattery, DeviceCategory};
-use crate::hid::{open_hid, write_and_read_overlapped, HidDeviceInfo};
+use crate::hid::{open_hid, read_overlapped, write_overlapped, HidDeviceInfo};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::CloseHandle;
 
 const LOGITECH_VID: u16 = 0x046D;
@@ -45,19 +46,34 @@ fn hidpp_query(
     }
 
     let mut rbuf = vec![0u8; in_len.max(20)];
-    // 若设备完全无应答（超时），立即停止重试以降低空闲接收器扫描耗时；
-    // 仅当收到无关异步包（如鼠标移动/按键事件）时再跳过并重试最多 3 次
-    for _attempt in 0..3 {
-        let Some(n) = write_and_read_overlapped(handle, &pkt, &mut rbuf, 120) else {
+    // 发送一次请求后在窗口期内持续排空异步/G HUB 干扰报文，避免重复发包导致应答错位；
+    // 若整轮超时未见目标应答，则再重试一次以兼容刚唤醒的无线鼠标
+    for _send_attempt in 0..2 {
+        if !write_overlapped(handle, &pkt, 150) {
             return HidppResult::Timeout;
-        };
-        if n >= 7 && (rbuf[0] == 0x10 || rbuf[0] == 0x11) {
-            if rbuf[1] == dev_idx && rbuf[2] == feat_idx && (rbuf[3] & 0x0F) == (func_sw & 0x0F) {
-                return HidppResult::Reply(rbuf);
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        for _drain in 0..8 {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            if remaining == 0 {
+                break;
             }
-            // 如果是 HID++ 错误包 (0xFF)
-            if rbuf[1] == dev_idx && rbuf[2] == 0xFF {
-                return HidppResult::Error;
+            let Some(n) = read_overlapped(handle, &mut rbuf, remaining.max(20)) else {
+                break;
+            };
+            if n >= 7 && (rbuf[0] == 0x10 || rbuf[0] == 0x11) && rbuf[1] == dev_idx {
+                if rbuf[2] == feat_idx && rbuf[3] == func_sw {
+                    return HidppResult::Reply(rbuf);
+                }
+                // HID++ 2.0 错误包 (0xFF) 与 HID++ 1.0 错误包 (0x8F)
+                if (rbuf[2] == 0xFF || rbuf[2] == 0x8F)
+                    && rbuf[3] == feat_idx
+                    && rbuf[4] == func_sw
+                {
+                    return HidppResult::Error;
+                }
             }
         }
     }
@@ -199,6 +215,7 @@ pub fn probe_logitech(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
                             charging,
                             online: true,
                             connection: if is_wired { "USB 有线" } else { "2.4G 无线" }.to_string(),
+                            last_seen_online_ts: None,
                         });
                         found = true;
                         break;
@@ -228,6 +245,7 @@ pub fn probe_logitech(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
                         charging,
                         online: true,
                         connection: if is_wired { "USB 有线" } else { "2.4G 无线" }.to_string(),
+                        last_seen_online_ts: None,
                     });
                     found = true;
                     break;
@@ -245,6 +263,7 @@ pub fn probe_logitech(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
                 charging: false,
                 online: false,
                 connection: if is_wired { "USB 有线" } else { "2.4G 无线" }.to_string(),
+                last_seen_online_ts: None,
             });
         }
 

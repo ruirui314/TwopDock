@@ -27,7 +27,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow, ULW_ALPHA};
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetClientRect, IsWindowVisible, UpdateLayeredWindow, ULW_ALPHA,
+};
 
 pub fn debug_log(s: &str) {
     use std::io::Write;
@@ -40,6 +43,7 @@ pub fn debug_log(s: &str) {
 pub struct D2dResources {
     pub factory: ID2D1Factory,
     pub dwrite: IDWriteFactory,
+    pub text_11_bold: IDWriteTextFormat,
     pub text_12: IDWriteTextFormat,
     pub text_12_bold: IDWriteTextFormat,
     pub text_13_bold: IDWriteTextFormat,
@@ -79,6 +83,19 @@ impl D2dResources {
             let _ = text_12.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = text_12.SetTrimming(&trimming, ellipsis.as_ref());
 
+            let text_11_bold = dwrite.CreateTextFormat(
+                PCWSTR(font_name.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.0,
+                PCWSTR(locale.as_ptr()),
+            )?;
+            let _ = text_11_bold.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = text_11_bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = text_11_bold.SetTrimming(&trimming, ellipsis.as_ref());
+
             let text_12_bold = dwrite.CreateTextFormat(
                 PCWSTR(font_name.as_ptr()),
                 None,
@@ -108,11 +125,64 @@ impl D2dResources {
             Ok(Self {
                 factory,
                 dwrite,
+                text_11_bold,
                 text_12,
                 text_12_bold,
                 text_13_bold,
             })
         }
+    }
+}
+
+pub fn read_hkcu_dword(sub_path: &str, value_name: &str) -> Option<u32> {
+    unsafe {
+        let sub = to_wide(sub_path);
+        let val = to_wide(value_name);
+        let mut data: u32 = 0;
+        let mut size: u32 = 4;
+        let rc = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut c_void),
+            Some(&mut size),
+        );
+        if rc.is_ok() {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn detect_taskbar_registry_flags() -> (Option<u32>, Option<u32>) {
+    let path = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    (
+        read_hkcu_dword(path, "TaskbarSmallIcons"),
+        read_hkcu_dword(path, "TaskbarSi"),
+    )
+}
+
+pub fn resolve_taskbar_hidden(auto_hide: bool, tray_visible: bool) -> bool {
+    auto_hide || !tray_visible
+}
+
+pub fn is_taskbar_hidden() -> bool {
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+        let auto_hide = (state & ABS_AUTOHIDE as usize) != 0;
+
+        let taskbar_name = to_wide("Shell_TrayWnd");
+        let tray_visible = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null())
+            .is_ok_and(|h| !h.is_invalid() && IsWindowVisible(h).as_bool());
+
+        resolve_taskbar_hidden(auto_hide, tray_visible)
     }
 }
 
@@ -478,6 +548,31 @@ pub fn fill_rounded(
             radiusY: radius,
         };
         rt.FillRoundedRectangle(&rr, brush);
+    }
+}
+
+pub fn stroke_rounded(
+    rt: &ID2D1RenderTarget,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    radius: f32,
+    stroke_width: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        rt.DrawRoundedRectangle(&rr, brush, stroke_width, None);
     }
 }
 
@@ -1088,5 +1183,13 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn resolve_taskbar_hidden_checks_autohide_and_tray_visibility() {
+        assert!(!resolve_taskbar_hidden(false, true));
+        assert!(resolve_taskbar_hidden(true, true));
+        assert!(resolve_taskbar_hidden(false, false));
+        assert!(resolve_taskbar_hidden(true, false));
     }
 }

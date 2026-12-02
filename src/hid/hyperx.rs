@@ -80,6 +80,7 @@ pub fn probe_hyperx(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
             charging,
             online,
             connection: "2.4G 无线".to_string(),
+            last_seen_online_ts: None,
         });
     }
 

@@ -128,6 +128,7 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
                         charging: false,
                         online,
                         connection: "蓝牙".to_string(),
+                        last_seen_online_ts: None,
                     });
                 }
             }

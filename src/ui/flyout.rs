@@ -1,16 +1,22 @@
-use crate::config::{is_autostart_enabled, set_autostart_enabled, AppConfig, DeviceBattery};
+use crate::config::{
+    devices_display_eq, is_autostart_enabled, set_autostart_enabled, unix_now_secs, AppConfig,
+    BatteryBarStyle, DeviceBattery, DeviceCategory,
+};
 use crate::ui::d2d::{
     accent_foreground_color, battery_accent_color, draw_back_icon, draw_category_icon,
     draw_connection_icon, draw_gear_icon, draw_text, enable_win11_acrylic_round, fill_rounded,
-    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, paint_d2d_to_hwnd,
-    rgba, D2dResources,
+    get_system_accent_color, get_window_dpi_scale, is_system_dark_taskbar, is_taskbar_hidden,
+    paint_d2d_to_hwnd, rgba, stroke_rounded, D2dResources,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -36,6 +42,65 @@ const FLYOUT_W_DIP: f32 = 316.0;
 const HEADER_H_DIP: f32 = 38.0;
 const ROW_H_DIP: f32 = 36.0;
 const FOOTER_H_DIP: f32 = 30.0;
+
+const STYLE_CARD_H_L: f32 = 88.0;
+const STYLE_CARD_H_R: f32 = 192.0;
+const STYLE_CARD_V_L: f32 = 198.0;
+const STYLE_CARD_V_R: f32 = 302.0;
+
+struct SettingsLayout {
+    banner_rect: Option<D2D_RECT_F>,
+    interval_label_top: f32,
+    interval_btn_top: f32,
+    style_row_top: f32,
+    style_row_bot: f32,
+    toggle_accent_y: f32,
+    toggle_merge_y: f32,
+    toggle_autostart_y: f32,
+    total_h: f32,
+}
+
+impl SettingsLayout {
+    fn compute(taskbar_hidden: bool) -> Self {
+        let (banner_rect, offset) = if taskbar_hidden {
+            (
+                Some(D2D_RECT_F {
+                    left: 14.0,
+                    top: 46.0,
+                    right: FLYOUT_W_DIP - 14.0,
+                    bottom: 74.0,
+                }),
+                36.0_f32,
+            )
+        } else {
+            (None, 0.0_f32)
+        };
+        Self {
+            banner_rect,
+            interval_label_top: 46.0 + offset,
+            interval_btn_top: 70.0 + offset,
+            style_row_top: 108.0 + offset,
+            style_row_bot: 146.0 + offset,
+            toggle_accent_y: 156.0 + offset,
+            toggle_merge_y: 186.0 + offset,
+            toggle_autostart_y: 216.0 + offset,
+            total_h: 256.0 + offset,
+        }
+    }
+}
+
+fn style_card_at(lx: f32, ly: f32, layout: &SettingsLayout) -> Option<BatteryBarStyle> {
+    if !(layout.style_row_top..=layout.style_row_bot).contains(&ly) {
+        return None;
+    }
+    if (STYLE_CARD_H_L..=STYLE_CARD_H_R).contains(&lx) {
+        Some(BatteryBarStyle::Horizontal)
+    } else if (STYLE_CARD_V_L..=STYLE_CARD_V_R).contains(&lx) {
+        Some(BatteryBarStyle::Vertical)
+    } else {
+        None
+    }
+}
 
 struct FlyoutLayout {
     w_dip: f32,
@@ -118,12 +183,15 @@ struct AllDevicesState {
     devices: Vec<DeviceBattery>,
     rect_screen: RECT,
     anchor_dock_rect: RECT,
+    anchor_tray_corner: Option<(i32, i32)>,
+    taskbar_hidden: bool,
     page: FlyoutPage,
     show_offline: bool,
     hover_refresh: bool,
     hover_settings: bool,
     hover_back: bool,
     hover_offline_toggle: bool,
+    hover_bar_style: Option<BatteryBarStyle>,
     tracking_mouse: bool,
     anim_step: u8,
     refreshing: bool,
@@ -139,12 +207,52 @@ pub struct AllDevicesFlyout {
     state: Rc<RefCell<AllDevicesState>>,
 }
 
+fn compute_tray_flyout_corner(scale: f32) -> (i32, i32) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon_rc = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        };
+
+        let pad_r = (12.0 * scale).round() as i32;
+        let gap_b = (8.0 * scale).round() as i32;
+        let right_px = mon_rc.right - pad_r;
+
+        let mut bottom_px = mon_rc.bottom - (20.0 * scale).round() as i32;
+        let taskbar_name = to_wide("Shell_TrayWnd");
+        if let Ok(tray) = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null()) {
+            let mut tray_rc = RECT::default();
+            if !tray.is_invalid()
+                && GetWindowRect(tray, &mut tray_rc).is_ok()
+                && tray_rc.top > mon_rc.top
+                && tray_rc.top < mon_rc.bottom
+            {
+                bottom_px = tray_rc.top.min(mon_rc.bottom - pad_r) - gap_b;
+            }
+        }
+        (right_px, bottom_px)
+    }
+}
+
 fn layout_at_hwnd(hwnd: HWND, state_rc: &RefCell<AllDevicesState>, dock_rect: RECT) {
     let scale = get_window_dpi_scale(hwnd);
-    let (w_dip, h_dip) = {
+    let (w_dip, h_dip, tray_corner) = {
         let st = state_rc.borrow();
-        match st.page {
-            FlyoutPage::Settings => (FLYOUT_W_DIP, 206.0_f32),
+        let (w, h) = match st.page {
+            FlyoutPage::Settings => (FLYOUT_W_DIP, SettingsLayout::compute(st.taskbar_hidden).total_h),
             FlyoutPage::Devices => {
                 let online_count = st.devices.iter().filter(|d| d.online).count();
                 let offline_count = st.devices.len() - online_count;
@@ -152,13 +260,20 @@ fn layout_at_hwnd(hwnd: HWND, state_rc: &RefCell<AllDevicesState>, dock_rect: RE
                     FlyoutLayout::compute(online_count, offline_count, st.show_offline, st.refreshing);
                 (layout.w_dip, layout.total_h)
             }
-        }
+        };
+        (w, h, st.anchor_tray_corner)
     };
 
     let px_w = (w_dip * scale).ceil() as i32;
     let px_h = (h_dip * scale).ceil() as i32;
-    let dst_x = dock_rect.left.max(8);
-    let dst_y = (dock_rect.top - px_h - (8.0 * scale) as i32).max(8);
+    let (dst_x, dst_y) = if let Some((right_px, bottom_px)) = tray_corner {
+        ((right_px - px_w).max(8), (bottom_px - px_h).max(8))
+    } else {
+        (
+            dock_rect.left.max(8),
+            (dock_rect.top - px_h - (8.0 * scale) as i32).max(8),
+        )
+    };
 
     state_rc.borrow_mut().rect_screen = RECT {
         left: dst_x,
@@ -205,6 +320,12 @@ fn hide_all_flyout_hwnd(hwnd: HWND, state_rc: &RefCell<AllDevicesState>) {
     st.hover_settings = false;
     st.hover_back = false;
     st.hover_offline_toggle = false;
+    st.hover_bar_style = None;
+    st.anchor_tray_corner = None;
+}
+
+pub fn should_expand_offline_by_default(devices: &[DeviceBattery], now_ts: u64) -> bool {
+    devices.iter().any(|d| d.is_short_offline(now_ts))
 }
 
 impl AllDevicesFlyout {
@@ -234,12 +355,15 @@ impl AllDevicesFlyout {
                 devices: Vec::new(),
                 rect_screen: RECT::default(),
                 anchor_dock_rect: RECT::default(),
+                anchor_tray_corner: None,
+                taskbar_hidden: false,
                 page: FlyoutPage::Devices,
                 show_offline: false,
                 hover_refresh: false,
                 hover_settings: false,
                 hover_back: false,
                 hover_offline_toggle: false,
+                hover_bar_style: None,
                 tracking_mouse: false,
                 anim_step: 0,
                 refreshing: false,
@@ -273,10 +397,8 @@ impl AllDevicesFlyout {
     pub fn update_devices(&self, devices: &[DeviceBattery]) {
         let (changed, visible, anchor) = {
             let mut st = self.state.borrow_mut();
-            let changed = st.devices != devices;
-            if changed {
-                st.devices = devices.to_vec();
-            }
+            let changed = !devices_display_eq(&st.devices, devices);
+            st.devices = devices.to_vec();
             if st.refreshing {
                 st.refresh_done = true;
             }
@@ -294,20 +416,54 @@ impl AllDevicesFlyout {
     pub fn show(&self, dock_rect: RECT) {
         unsafe {
             enable_win11_acrylic_round(self.hwnd, is_system_dark_taskbar());
+            let hidden = is_taskbar_hidden();
+            let tray_corner = if hidden
+                || dock_rect.bottom <= dock_rect.top
+                || dock_rect.right <= dock_rect.left
+            {
+                Some(compute_tray_flyout_corner(get_window_dpi_scale(self.hwnd)))
+            } else {
+                None
+            };
             {
                 let mut st = self.state.borrow_mut();
                 st.page = FlyoutPage::Devices;
-                st.show_offline = false;
+                st.show_offline = should_expand_offline_by_default(&st.devices, unix_now_secs());
                 st.hover_refresh = false;
                 st.hover_settings = false;
                 st.hover_back = false;
                 st.hover_offline_toggle = false;
+                st.hover_bar_style = None;
+                st.taskbar_hidden = hidden;
+                st.anchor_tray_corner = tray_corner;
                 st.anchor_dock_rect = dock_rect;
             }
             layout_at_hwnd(self.hwnd, &self.state, dock_rect);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
             start_refresh_hwnd(self.hwnd, &self.state);
+        }
+    }
+
+    pub fn sync_taskbar_hidden(&self) {
+        if !self.is_visible() {
+            return;
+        }
+        let hidden = is_taskbar_hidden();
+        let (need_relayout, anchor) = {
+            let mut st = self.state.borrow_mut();
+            if st.taskbar_hidden == hidden {
+                return;
+            }
+            st.taskbar_hidden = hidden;
+            st.hover_bar_style = None;
+            (st.page == FlyoutPage::Settings, st.anchor_dock_rect)
+        };
+        if need_relayout {
+            layout_at_hwnd(self.hwnd, &self.state, anchor);
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
         }
     }
 
@@ -355,6 +511,8 @@ unsafe extern "system" fn all_wnd_proc(
                 hover_set,
                 hover_back,
                 hover_off_toggle,
+                hover_bar_style,
+                taskbar_hidden,
                 anim_step,
                 refreshing,
             ) = {
@@ -370,6 +528,8 @@ unsafe extern "system" fn all_wnd_proc(
                     st.hover_settings,
                     st.hover_back,
                     st.hover_offline_toggle,
+                    st.hover_bar_style,
+                    st.taskbar_hidden,
                     st.anim_step,
                     st.refreshing,
                 )
@@ -415,10 +575,30 @@ unsafe extern "system" fn all_wnd_proc(
                 let Ok(div_b) = rt.CreateSolidColorBrush(&div_col, None) else { return; };
 
                 if page == FlyoutPage::Settings {
+                    let sl = SettingsLayout::compute(taskbar_hidden);
                     let accent = get_system_accent_color(dark);
                     let accent_fg = accent_foreground_color(accent);
                     let Ok(acc_b) = rt.CreateSolidColorBrush(&accent, None) else { return; };
                     let Ok(afg_b) = rt.CreateSolidColorBrush(&accent_fg, None) else { return; };
+
+                    let dis_txt_col = if dark {
+                        rgba(255, 255, 255, 0.34)
+                    } else {
+                        rgba(0, 0, 0, 0.34)
+                    };
+                    let dis_trk_col = if dark {
+                        rgba(255, 255, 255, 0.08)
+                    } else {
+                        rgba(0, 0, 0, 0.07)
+                    };
+                    let dis_knob_col = if dark {
+                        rgba(255, 255, 255, 0.28)
+                    } else {
+                        rgba(0, 0, 0, 0.25)
+                    };
+                    let Ok(dis_txt_b) = rt.CreateSolidColorBrush(&dis_txt_col, None) else { return; };
+                    let Ok(dis_trk_b) = rt.CreateSolidColorBrush(&dis_trk_col, None) else { return; };
+                    let Ok(dis_knob_b) = rt.CreateSolidColorBrush(&dis_knob_col, None) else { return; };
 
                     // 左上角返回按钮 + 设置标题
                     if hover_back {
@@ -440,15 +620,73 @@ unsafe extern "system" fn all_wnd_proc(
                     );
                     fill_rounded(rt, 14.0, 39.0, w_dip - 14.0, 40.0, 0.5, &div_b);
 
+                    if let Some(br) = sl.banner_rect {
+                        let (warn_bg, warn_bd, warn_fg) = if dark {
+                            (
+                                rgba(252, 225, 0, 0.12),
+                                rgba(252, 225, 0, 0.35),
+                                rgba(255, 224, 130, 0.96),
+                            )
+                        } else {
+                            (
+                                rgba(217, 119, 6, 0.10),
+                                rgba(217, 119, 6, 0.30),
+                                rgba(154, 82, 0, 0.96),
+                            )
+                        };
+                        if let (Ok(wbg_b), Ok(wbd_b), Ok(wfg_b)) = (
+                            rt.CreateSolidColorBrush(&warn_bg, None),
+                            rt.CreateSolidColorBrush(&warn_bd, None),
+                            rt.CreateSolidColorBrush(&warn_fg, None),
+                        ) {
+                            fill_rounded(rt, br.left, br.top, br.right, br.bottom, 5.0, &wbg_b);
+                            stroke_rounded(rt, br.left, br.top, br.right, br.bottom, 5.0, 1.0, &wbd_b);
+                            let cx = br.left + 12.0;
+                            let cy = (br.top + br.bottom) * 0.5;
+                            let circle = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: 5.5,
+                                radiusY: 5.5,
+                            };
+                            rt.DrawEllipse(&circle, &wfg_b, 1.15, None);
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: cx, y: cy - 2.6 },
+                                D2D_POINT_2F { x: cx, y: cy + 0.5 },
+                                &wfg_b,
+                                1.25,
+                                None,
+                            );
+                            let dot = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy + 2.6 },
+                                radiusX: 0.7,
+                                radiusY: 0.7,
+                            };
+                            rt.FillEllipse(&dot, &wfg_b);
+                            draw_text(
+                                rt,
+                                &d2d.text_12,
+                                "使用 Dock 栏需要打开任务栏",
+                                D2D_RECT_F {
+                                    left: br.left + 24.0,
+                                    top: br.top,
+                                    right: br.right - 8.0,
+                                    bottom: br.bottom,
+                                },
+                                &wfg_b,
+                                0,
+                            );
+                        }
+                    }
+
                     draw_text(
                         rt,
                         &d2d.text_12,
                         "电量检测频率",
                         D2D_RECT_F {
                             left: 14.0,
-                            top: 46.0,
+                            top: sl.interval_label_top,
                             right: 160.0,
-                            bottom: 66.0,
+                            bottom: sl.interval_label_top + 20.0,
                         },
                         &sub_b,
                         0,
@@ -461,9 +699,9 @@ unsafe extern "system" fn all_wnd_proc(
                         fill_rounded(
                             rt,
                             bx,
-                            70.0,
+                            sl.interval_btn_top,
                             bx + btn_w,
-                            96.0,
+                            sl.interval_btn_top + 26.0,
                             4.0,
                             if active { &acc_b } else { &trk_b },
                         );
@@ -473,9 +711,9 @@ unsafe extern "system" fn all_wnd_proc(
                             label,
                             D2D_RECT_F {
                                 left: bx,
-                                top: 70.0,
+                                top: sl.interval_btn_top,
                                 right: bx + btn_w,
-                                bottom: 96.0,
+                                bottom: sl.interval_btn_top + 26.0,
                             },
                             if active { &afg_b } else { &txt_b },
                             1,
@@ -483,7 +721,194 @@ unsafe extern "system" fn all_wnd_proc(
                         bx += btn_w + gap;
                     }
 
-                    let draw_toggle = |y: f32, label: &str, on: bool| {
+                    // 电量条样式可视化选择（任务栏隐藏时禁用并置灰）
+                    let dock_enabled = !taskbar_hidden;
+                    draw_text(
+                        rt,
+                        &d2d.text_12,
+                        "电量条样式",
+                        D2D_RECT_F {
+                            left: 14.0,
+                            top: sl.style_row_top,
+                            right: 82.0,
+                            bottom: sl.style_row_bot,
+                        },
+                        if dock_enabled { &txt_b } else { &dis_txt_b },
+                        0,
+                    );
+
+                    let card_idle_bg = if dark {
+                        rgba(255, 255, 255, 0.04)
+                    } else {
+                        rgba(0, 0, 0, 0.04)
+                    };
+                    let card_idle_bd = if dark {
+                        rgba(255, 255, 255, 0.14)
+                    } else {
+                        rgba(0, 0, 0, 0.14)
+                    };
+                    let card_hov_bd = if dark {
+                        rgba(255, 255, 255, 0.28)
+                    } else {
+                        rgba(0, 0, 0, 0.28)
+                    };
+                    let card_dis_bg = if dark {
+                        rgba(255, 255, 255, 0.025)
+                    } else {
+                        rgba(0, 0, 0, 0.025)
+                    };
+                    let card_dis_sel_bd = if dark {
+                        rgba(255, 255, 255, 0.20)
+                    } else {
+                        rgba(0, 0, 0, 0.20)
+                    };
+                    let mut sel_bg_col = accent;
+                    sel_bg_col.a = if dark { 0.16 } else { 0.12 };
+                    let demo_bar_col = battery_accent_color(Some(85), false, true, dark, cfg.use_system_accent);
+
+                    if let (
+                        Ok(idle_bg_b),
+                        Ok(idle_bd_b),
+                        Ok(hov_bd_b),
+                        Ok(dis_bg_b),
+                        Ok(dis_sel_bd_b),
+                        Ok(sel_bg_b),
+                        Ok(demo_bar_b),
+                    ) = (
+                        rt.CreateSolidColorBrush(&card_idle_bg, None),
+                        rt.CreateSolidColorBrush(&card_idle_bd, None),
+                        rt.CreateSolidColorBrush(&card_hov_bd, None),
+                        rt.CreateSolidColorBrush(&card_dis_bg, None),
+                        rt.CreateSolidColorBrush(&card_dis_sel_bd, None),
+                        rt.CreateSolidColorBrush(&sel_bg_col, None),
+                        rt.CreateSolidColorBrush(&demo_bar_col, None),
+                    ) {
+                        let card_fg_b = if dock_enabled { &txt_b } else { &dis_txt_b };
+                        let card_trk_b = if dock_enabled { &trk_b } else { &dis_trk_b };
+                        let card_bar_b = if dock_enabled { &demo_bar_b } else { &dis_knob_b };
+
+                        let draw_card_chrome = |card_l: f32, card_r: f32, style: BatteryBarStyle| {
+                            let selected = cfg.battery_bar_style == style;
+                            let hovered = dock_enabled && hover_bar_style == Some(style);
+                            let (bg_b, bd_b, sw) = if !dock_enabled {
+                                (
+                                    &dis_bg_b,
+                                    if selected { &dis_sel_bd_b } else { &dis_trk_b },
+                                    1.0_f32,
+                                )
+                            } else if selected {
+                                (&sel_bg_b, &acc_b, 1.5_f32)
+                            } else if hovered {
+                                (&hov_b, &hov_bd_b, 1.0_f32)
+                            } else {
+                                (&idle_bg_b, &idle_bd_b, 1.0_f32)
+                            };
+                            fill_rounded(
+                                rt,
+                                card_l,
+                                sl.style_row_top,
+                                card_r,
+                                sl.style_row_bot,
+                                6.0,
+                                bg_b,
+                            );
+                            stroke_rounded(
+                                rt,
+                                card_l,
+                                sl.style_row_top,
+                                card_r,
+                                sl.style_row_bot,
+                                6.0,
+                                sw,
+                                bd_b,
+                            );
+                        };
+
+                        // Card 1: 横向电量条 Demo
+                        draw_card_chrome(STYLE_CARD_H_L, STYLE_CARD_H_R, BatteryBarStyle::Horizontal);
+                        draw_category_icon(
+                            rt,
+                            DeviceCategory::Mouse,
+                            STYLE_CARD_H_L + 8.0,
+                            sl.style_row_top + 10.0,
+                            18.0,
+                            card_fg_b,
+                        );
+                        draw_text(
+                            rt,
+                            &d2d.text_11_bold,
+                            "100%",
+                            D2D_RECT_F {
+                                left: STYLE_CARD_H_L + 32.0,
+                                top: sl.style_row_top + 4.0,
+                                right: STYLE_CARD_H_R - 10.0,
+                                bottom: sl.style_row_top + 19.0,
+                            },
+                            card_fg_b,
+                            0,
+                        );
+                        let h_bar_l = STYLE_CARD_H_L + 32.0;
+                        let h_bar_r = STYLE_CARD_H_R - 10.0;
+                        let h_bar_w = h_bar_r - h_bar_l;
+                        for (row_idx, ratio) in [(0, 1.0_f32), (1, 0.72_f32)] {
+                            let by = sl.style_row_top + 22.0 + (row_idx as f32) * 5.5;
+                            fill_rounded(rt, h_bar_l, by, h_bar_r, by + 2.5, 1.25, card_trk_b);
+                            fill_rounded(
+                                rt,
+                                h_bar_l,
+                                by,
+                                h_bar_l + h_bar_w * ratio,
+                                by + 2.5,
+                                1.25,
+                                card_bar_b,
+                            );
+                        }
+
+                        // Card 2: 竖向电量条 Demo（图标左侧竖条从右往左增加，百分比右侧竖向居中）
+                        draw_card_chrome(STYLE_CARD_V_L, STYLE_CARD_V_R, BatteryBarStyle::Vertical);
+                        let v_bar_top = sl.style_row_top + 10.0;
+                        let v_bar_bot = sl.style_row_top + 28.0;
+                        let v_bar_h = v_bar_bot - v_bar_top;
+                        for (bar_l, ratio) in [
+                            (STYLE_CARD_V_L + 15.0, 0.62_f32),
+                            (STYLE_CARD_V_L + 20.0, 1.0_f32),
+                        ] {
+                            let bar_r = bar_l + 2.6;
+                            fill_rounded(rt, bar_l, v_bar_top, bar_r, v_bar_bot, 1.3, card_trk_b);
+                            fill_rounded(
+                                rt,
+                                bar_l,
+                                v_bar_bot - v_bar_h * ratio,
+                                bar_r,
+                                v_bar_bot,
+                                1.3,
+                                card_bar_b,
+                            );
+                        }
+                        draw_category_icon(
+                            rt,
+                            DeviceCategory::Mouse,
+                            STYLE_CARD_V_L + 28.5,
+                            sl.style_row_top + 10.0,
+                            18.0,
+                            card_fg_b,
+                        );
+                        draw_text(
+                            rt,
+                            &d2d.text_12_bold,
+                            "100%",
+                            D2D_RECT_F {
+                                left: STYLE_CARD_V_L + 52.0,
+                                top: sl.style_row_top,
+                                right: STYLE_CARD_V_R - 8.0,
+                                bottom: sl.style_row_bot,
+                            },
+                            card_fg_b,
+                            0,
+                        );
+                    }
+
+                    let draw_toggle = |y: f32, label: &str, on: bool, enabled: bool| {
                         draw_text(
                             rt,
                             &d2d.text_12,
@@ -494,40 +919,40 @@ unsafe extern "system" fn all_wnd_proc(
                                 right: w_dip - 56.0,
                                 bottom: y + 28.0,
                             },
-                            &txt_b,
+                            if enabled { &txt_b } else { &dis_txt_b },
                             0,
                         );
                         let sw_l = w_dip - 48.0;
                         let sw_r = w_dip - 14.0;
-                        fill_rounded(
-                            rt,
-                            sw_l,
-                            y + 5.0,
-                            sw_r,
-                            y + 23.0,
-                            9.0,
-                            if on { &acc_b } else { &trk_b },
-                        );
+                        let sw_bg = if !enabled {
+                            &dis_trk_b
+                        } else if on {
+                            &acc_b
+                        } else {
+                            &trk_b
+                        };
+                        fill_rounded(rt, sw_l, y + 5.0, sw_r, y + 23.0, 9.0, sw_bg);
                         let kx = if on { sw_r - 15.0 } else { sw_l + 3.0 };
-                        fill_rounded(
-                            rt,
-                            kx,
-                            y + 8.0,
-                            kx + 12.0,
-                            y + 20.0,
-                            6.0,
-                            if on { &afg_b } else { &sub_b },
-                        );
+                        let knob_b = if !enabled {
+                            &dis_knob_b
+                        } else if on {
+                            &afg_b
+                        } else {
+                            &sub_b
+                        };
+                        fill_rounded(rt, kx, y + 8.0, kx + 12.0, y + 20.0, 6.0, knob_b);
                     };
 
-                    draw_toggle(106.0, "电量充足使用系统主题色", cfg.use_system_accent);
-                    draw_toggle(136.0, "同品类合并细线", cfg.merge_same_category);
-                    draw_toggle(166.0, "开机自动启动", autostart);
+                    draw_toggle(sl.toggle_accent_y, "电量充足使用系统主题色", cfg.use_system_accent, true);
+                    draw_toggle(sl.toggle_merge_y, "同品类合并细线", cfg.merge_same_category, dock_enabled);
+                    draw_toggle(sl.toggle_autostart_y, "开机自动启动", autostart, true);
                     return;
                 }
 
+                let now_ts = unix_now_secs();
                 let online_devs: Vec<&DeviceBattery> = devices.iter().filter(|d| d.online).collect();
-                let offline_devs: Vec<&DeviceBattery> = devices.iter().filter(|d| !d.online).collect();
+                let mut offline_devs: Vec<&DeviceBattery> = devices.iter().filter(|d| !d.online).collect();
+                offline_devs.sort_by_key(|d| !d.is_short_offline(now_ts));
                 let layout = FlyoutLayout::compute(
                     online_devs.len(),
                     offline_devs.len(),
@@ -729,9 +1154,16 @@ unsafe extern "system" fn all_wnd_proc(
                 }
                 match st.page {
                     FlyoutPage::Settings => {
+                        let sl = SettingsLayout::compute(st.taskbar_hidden);
                         let over_back = (8.0..=32.0).contains(&lx) && (8.0..=32.0).contains(&ly);
-                        let c = over_back != st.hover_back;
+                        let over_style = if st.taskbar_hidden {
+                            None
+                        } else {
+                            style_card_at(lx, ly, &sl)
+                        };
+                        let c = over_back != st.hover_back || over_style != st.hover_bar_style;
                         st.hover_back = over_back;
+                        st.hover_bar_style = over_style;
                         st.hover_refresh = false;
                         st.hover_settings = false;
                         st.hover_offline_toggle = false;
@@ -767,6 +1199,7 @@ unsafe extern "system" fn all_wnd_proc(
                         st.hover_settings = over_set;
                         st.hover_offline_toggle = over_off;
                         st.hover_back = false;
+                        st.hover_bar_style = None;
                         c1 || c2 || c3
                     }
                 }
@@ -783,11 +1216,13 @@ unsafe extern "system" fn all_wnd_proc(
                 let c = st.hover_refresh
                     || st.hover_settings
                     || st.hover_back
-                    || st.hover_offline_toggle;
+                    || st.hover_offline_toggle
+                    || st.hover_bar_style.is_some();
                 st.hover_refresh = false;
                 st.hover_settings = false;
                 st.hover_back = false;
                 st.hover_offline_toggle = false;
+                st.hover_bar_style = None;
                 c
             };
             if changed {
@@ -833,9 +1268,9 @@ unsafe extern "system" fn all_wnd_proc(
             let scale = get_window_dpi_scale(hwnd);
             let lx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let (page, anchor_rect) = {
+            let (page, anchor_rect, taskbar_hidden) = {
                 let st = state_rc.borrow();
-                (st.page, st.anchor_dock_rect)
+                (st.page, st.anchor_dock_rect, st.taskbar_hidden)
             };
 
             match page {
@@ -846,16 +1281,18 @@ unsafe extern "system" fn all_wnd_proc(
                             st.page = FlyoutPage::Devices;
                             st.hover_back = false;
                             st.hover_settings = false;
+                            st.hover_bar_style = None;
                         }
                         layout_at_hwnd(hwnd, state_rc, anchor_rect);
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
 
+                    let sl = SettingsLayout::compute(taskbar_hidden);
                     let mut cfg_cb: Option<Rc<dyn Fn()>> = None;
                     let mut need_redraw = false;
 
-                    if (68.0..=98.0).contains(&ly) {
+                    if ((sl.interval_btn_top - 2.0)..=(sl.interval_btn_top + 28.0)).contains(&ly) {
                         let mut bx = 14.0_f32;
                         for &(secs, _) in INTERVAL_OPTIONS {
                             if lx >= bx && lx <= bx + 52.0 {
@@ -871,7 +1308,39 @@ unsafe extern "system" fn all_wnd_proc(
                             }
                             bx += 59.0;
                         }
-                    } else if (106.0..=134.0).contains(&ly) {
+                    } else if !taskbar_hidden {
+                        if let Some(selected_style) = style_card_at(lx, ly, &sl) {
+                            let st = state_rc.borrow();
+                            {
+                                let mut c = st.config.borrow_mut();
+                                c.battery_bar_style = selected_style;
+                                c.save();
+                            }
+                            cfg_cb = Some(st.on_config_changed.clone());
+                            need_redraw = true;
+                        } else if (sl.toggle_accent_y..=sl.toggle_accent_y + 28.0).contains(&ly) {
+                            let st = state_rc.borrow();
+                            {
+                                let mut c = st.config.borrow_mut();
+                                c.use_system_accent = !c.use_system_accent;
+                                c.save();
+                            }
+                            cfg_cb = Some(st.on_config_changed.clone());
+                            need_redraw = true;
+                        } else if (sl.toggle_merge_y..=sl.toggle_merge_y + 28.0).contains(&ly) {
+                            let st = state_rc.borrow();
+                            {
+                                let mut c = st.config.borrow_mut();
+                                c.merge_same_category = !c.merge_same_category;
+                                c.save();
+                            }
+                            cfg_cb = Some(st.on_config_changed.clone());
+                            need_redraw = true;
+                        } else if (sl.toggle_autostart_y..=sl.toggle_autostart_y + 28.0).contains(&ly) {
+                            set_autostart_enabled(!is_autostart_enabled());
+                            need_redraw = true;
+                        }
+                    } else if (sl.toggle_accent_y..=sl.toggle_accent_y + 28.0).contains(&ly) {
                         let st = state_rc.borrow();
                         {
                             let mut c = st.config.borrow_mut();
@@ -880,16 +1349,7 @@ unsafe extern "system" fn all_wnd_proc(
                         }
                         cfg_cb = Some(st.on_config_changed.clone());
                         need_redraw = true;
-                    } else if (136.0..=164.0).contains(&ly) {
-                        let st = state_rc.borrow();
-                        {
-                            let mut c = st.config.borrow_mut();
-                            c.merge_same_category = !c.merge_same_category;
-                            c.save();
-                        }
-                        cfg_cb = Some(st.on_config_changed.clone());
-                        need_redraw = true;
-                    } else if (166.0..=194.0).contains(&ly) {
+                    } else if (sl.toggle_autostart_y..=sl.toggle_autostart_y + 28.0).contains(&ly) {
                         set_autostart_enabled(!is_autostart_enabled());
                         need_redraw = true;
                     }
@@ -928,12 +1388,15 @@ unsafe extern "system" fn all_wnd_proc(
                     };
 
                     if hit_settings {
+                        let hidden = is_taskbar_hidden();
                         {
                             let mut st = state_rc.borrow_mut();
                             st.page = FlyoutPage::Settings;
+                            st.taskbar_hidden = hidden;
                             st.hover_settings = false;
                             st.hover_refresh = false;
                             st.hover_offline_toggle = false;
+                            st.hover_bar_style = None;
                         }
                         layout_at_hwnd(hwnd, state_rc, anchor_rect);
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1213,5 +1676,81 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DeviceCategory, SHORT_OFFLINE_SECS};
+
+    fn make_dev(online: bool, last_seen_online_ts: Option<u64>) -> DeviceBattery {
+        DeviceBattery {
+            id: "dev_1".to_string(),
+            name: "Test Mouse".to_string(),
+            category: DeviceCategory::Mouse,
+            percentage: Some(80),
+            charging: false,
+            online,
+            connection: "2.4G 无线".to_string(),
+            last_seen_online_ts,
+        }
+    }
+
+    #[test]
+    fn flyout_expands_offline_by_default_only_when_short_offline_exists() {
+        let now = 1_700_100_000;
+        assert!(!should_expand_offline_by_default(
+            &[make_dev(true, Some(now))],
+            now
+        ));
+        assert!(!should_expand_offline_by_default(
+            &[
+                make_dev(true, Some(now)),
+                make_dev(false, Some(now - SHORT_OFFLINE_SECS - 1)),
+                make_dev(false, None),
+            ],
+            now
+        ));
+        assert!(should_expand_offline_by_default(
+            &[
+                make_dev(true, Some(now)),
+                make_dev(false, Some(now - 120)),
+            ],
+            now
+        ));
+        assert!(should_expand_offline_by_default(
+            &[make_dev(false, Some(now - SHORT_OFFLINE_SECS))],
+            now
+        ));
+    }
+
+    #[test]
+    fn settings_layout_shifts_when_taskbar_hidden_and_hit_tests_style_cards() {
+        let normal = SettingsLayout::compute(false);
+        assert!(normal.banner_rect.is_none());
+        assert_eq!(normal.total_h, 256.0);
+        assert_eq!(
+            style_card_at(STYLE_CARD_H_L + 10.0, normal.style_row_top + 10.0, &normal),
+            Some(BatteryBarStyle::Horizontal)
+        );
+        assert_eq!(
+            style_card_at(STYLE_CARD_V_L + 10.0, normal.style_row_top + 10.0, &normal),
+            Some(BatteryBarStyle::Vertical)
+        );
+
+        let hidden = SettingsLayout::compute(true);
+        assert!(hidden.banner_rect.is_some());
+        assert_eq!(hidden.total_h, 292.0);
+        assert_eq!(hidden.style_row_top - normal.style_row_top, 36.0);
+        assert_eq!(hidden.toggle_merge_y - normal.toggle_merge_y, 36.0);
+        assert_eq!(
+            style_card_at(STYLE_CARD_H_L + 10.0, normal.style_row_top + 10.0, &hidden),
+            None
+        );
+        assert_eq!(
+            style_card_at(STYLE_CARD_V_L + 10.0, hidden.style_row_top + 10.0, &hidden),
+            Some(BatteryBarStyle::Vertical)
+        );
     }
 }

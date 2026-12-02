@@ -110,6 +110,7 @@ pub fn probe_razer(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
             charging: charging || is_wired,
             online,
             connection: if is_wired { "USB 有线" } else { "2.4G 无线" }.to_string(),
+            last_seen_online_ts: None,
         });
     }
 

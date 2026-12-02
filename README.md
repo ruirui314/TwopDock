@@ -1,71 +1,27 @@
 <div align="center">
   <img src="assets/logo.png" width="88" alt="TwopDock Logo" />
   <h1>TwopDock</h1>
-  <p>一个轻量级的 Windows 外设电量监控工具，基于 <strong>Rust + Win32 / Direct2D</strong> 开发，在任务栏区域实时显示无线鼠标、耳机、手柄、键盘等外设的电量状态。</p>
+  <p>一个轻量级的 Windows 外设电量监控工具，在任务栏实时显示无线鼠标、耳机、手柄、键盘等外设的电量状态。</p>
 </div>
 
 ## 界面演示
 
 ![TwopDock 演示](assets/demo.gif)
 
-## 功能特性
+## 主要功能
 
-- **任务栏悬浮 Dock**：贴合 Windows 任务栏左下角展示外设电量，悬停槽位显示设备名与电量提示，自适应系统深浅色主题、Windows 系统主题色与高 DPI 缩放；全屏游戏或视频时自动取消置顶让出画面。
-- **多品牌 / 多协议支持**：
-  - **Razer（雷蛇）** 无线外设
-  - **Logitech（罗技）** 无线外设
-  - **HyperX** 无线外设
-  - **游戏手柄**（Xbox / XInput 及常见 HID 手柄）
-  - **系统 PnP 电池设备**（Windows 原生暴露电池信息的蓝牙等设备）
-- **Win11 原生 Acrylic 飞出面板**：
-  - 点击任务栏 Dock 展开 **设备列表**，查看全部在线外设、连接协议与充电状态；离线/休眠设备默认折叠，可一键展开或收起。
-  - 点击面板右上角齿轮图标切换 **设置页**，支持调整电量检测频率（15s / 30s / 1m / 2m / 5m）、切换「电量充足使用系统主题色」（默认开启，关闭时显示绿色）、切换「同品类合并细线」以及开机自启。
-- **事件驱动刷新 + 系统托盘常驻**：监听 Windows 设备插拔事件即时刷新状态；系统托盘悬浮显示 `TwopDock`，右键提供简洁的「设备列表 / 退出应用」菜单。
+- **任务栏电量 Dock**：常驻任务栏左下角展示外设电量，悬停可查看设备名称与详细电量；自动适配深浅色主题、系统主题色及默认/小任务栏尺寸；全屏游戏或观影时自动避让。
+- **多样式电量条**：支持横向与竖向两种电量条样式，在设置页中可通过可视化预览直接切换；支持同品类多设备合并显示。
+- **设备列表与快捷设置**：点击 Dock 栏或系统托盘即可展开设备列表，查看在线设备、连接方式与充电状态，并支持展开/收起离线设备；设置页支持调整检测频率、电量条样式、系统主题色、同品类合并与开机自启。
+- **任务栏隐藏兼容**：当系统隐藏任务栏时，自动隐藏 Dock 栏并在设置页禁用 Dock 相关选项，仍可通过系统托盘随时查看设备列表；重新开启任务栏后自动恢复。
+- **多品牌外设支持**：支持雷蛇（Razer）、罗技（Logitech）、HyperX、Xbox / 常见无线手柄及系统蓝牙电量设备，设备插拔或唤醒后自动更新电量。
 
-## 环境要求与编译
+## 下载与使用
 
-- **运行环境**：Windows 10 / Windows 11
-- **编译环境**：[Rust](https://www.rust-lang.org/)（Edition 2021）
+1. 前往 [Releases](https://github.com/ruirui314/TwopDock/releases) 页面下载最新版本。
+2. 运行 `battery_dock.exe` 即可在任务栏与系统托盘中使用。
 
-```powershell
-# 克隆仓库
-git clone https://github.com/ruirui314/TwopDock.git
-cd TwopDock
-
-# 编译 Release 版本
-cargo build --release
-```
-
-编译完成后，可执行文件位于：
-
-```text
-target/release/battery_dock.exe
-```
-
-## 使用与配置
-
-1. 直接运行 `battery_dock.exe` 即可启动，程序会在系统托盘常驻并在任务栏显示电量 Dock。
-2. 配置文件自动保存于：
-
-```text
-%APPDATA%\BatteryDock\config.json
-```
-
-常用配置项：
-- `poll_interval_secs`：电量轮询间隔（秒），默认 `60`
-- `use_system_accent`：电量充足（`> 30%`）时是否使用 Windows 系统主题色，默认 `true`
-- `merge_same_category`：是否合并同品类设备并在底部以细线堆叠显示，默认 `true`
-- `hide_sleeping`：是否隐藏休眠/未开机设备，默认 `false`
-
-运行日志位于 `%TEMP%\battery_dock.log`，排查问题时可查看该文件。
-
-## Roadmap
-
-- [x] 补充界面演示 GIF 与品牌 Logo
-- [x] 自动构建 GitHub Release 流程
-- [ ] 持续适配更多品牌与型号的无线外设
-- [ ] 优化多显示器与不同任务栏布局下的适配细节
-- [ ] 低电量系统通知提醒
+如需自行编译，安装 Rust 后在项目根目录执行 `cargo build --release`。
 
 ## 开源协议
 

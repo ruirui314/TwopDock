@@ -4,15 +4,15 @@ mod config;
 mod hid;
 mod ui;
 
-use config::{AppConfig, DeviceBattery};
-use std::cell::RefCell;
+use config::{devices_display_eq, load_device_cache, save_device_cache, AppConfig, DeviceBattery, DeviceCategory};
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ui::d2d::D2dResources;
 use ui::{AllDevicesFlyout, DockWindow, TrayMenuFlyout};
 use windows::core::PCWSTR;
@@ -26,7 +26,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     HCMNOTIFICATION,
 };
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,14 +34,15 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadIconW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadIconW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
+    SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
     DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE,
     DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE,
     DEV_BROADCAST_DEVICEINTERFACE_W, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
@@ -140,12 +141,163 @@ unsafe extern "system" fn cm_notify_callback(
     0
 }
 
+struct WakeActivityMonitor {
+    has_sleeping_mouse: bool,
+    has_sleeping_keyboard: bool,
+    last_cursor: Option<(i32, i32)>,
+    last_input_time: Option<u32>,
+    cursor_idle_ticks: u32,
+    input_idle_ticks: u32,
+    mouse_wake_attempts: u8,
+    input_wake_attempts: u8,
+    last_trigger: Option<Instant>,
+}
+
+impl WakeActivityMonitor {
+    fn new() -> Self {
+        Self {
+            has_sleeping_mouse: false,
+            has_sleeping_keyboard: false,
+            last_cursor: None,
+            last_input_time: None,
+            cursor_idle_ticks: 0,
+            input_idle_ticks: 0,
+            mouse_wake_attempts: 0,
+            input_wake_attempts: 0,
+            last_trigger: None,
+        }
+    }
+
+    fn update_devices(&mut self, devices: &[DeviceBattery], snapshot: Option<((i32, i32), u32)>) {
+        let sleeping_mouse = devices
+            .iter()
+            .any(|d| !d.online && d.category == DeviceCategory::Mouse);
+        let sleeping_keyboard = devices
+            .iter()
+            .any(|d| !d.online && d.category == DeviceCategory::Keyboard);
+
+        if sleeping_mouse && !self.has_sleeping_mouse {
+            self.mouse_wake_attempts = 0;
+            self.input_wake_attempts = 0;
+            if let Some((pos, input_time)) = snapshot {
+                if self.last_cursor.is_none() {
+                    self.last_cursor = Some(pos);
+                }
+                if self.last_input_time.is_none() {
+                    self.last_input_time = Some(input_time);
+                }
+            }
+        } else if !sleeping_mouse && self.has_sleeping_mouse {
+            self.mouse_wake_attempts = 0;
+            if !sleeping_keyboard {
+                self.input_wake_attempts = 0;
+                self.last_trigger = None;
+            }
+        }
+
+        if sleeping_keyboard && !self.has_sleeping_keyboard {
+            self.input_wake_attempts = 0;
+            if let Some((pos, input_time)) = snapshot {
+                if self.last_cursor.is_none() {
+                    self.last_cursor = Some(pos);
+                }
+                if self.last_input_time.is_none() {
+                    self.last_input_time = Some(input_time);
+                }
+            }
+        } else if !sleeping_keyboard && self.has_sleeping_keyboard {
+            self.input_wake_attempts = 0;
+            if !sleeping_mouse {
+                self.last_trigger = None;
+            }
+        }
+
+        self.has_sleeping_mouse = sleeping_mouse;
+        self.has_sleeping_keyboard = sleeping_keyboard;
+    }
+
+    fn tick(&mut self, now: Instant, cur_pos: (i32, i32), cur_input_time: u32) -> bool {
+        let cursor_moved = self.last_cursor.is_some_and(|p| p != cur_pos);
+        let input_changed = self.last_input_time.is_some_and(|t| t != cur_input_time);
+        self.last_cursor = Some(cur_pos);
+        self.last_input_time = Some(cur_input_time);
+
+        if cursor_moved {
+            if self.cursor_idle_ticks >= 6 {
+                self.mouse_wake_attempts = 0;
+            }
+            self.cursor_idle_ticks = 0;
+        } else {
+            self.cursor_idle_ticks = self.cursor_idle_ticks.saturating_add(1);
+        }
+
+        if input_changed {
+            if self.input_idle_ticks >= 6 {
+                self.input_wake_attempts = 0;
+            }
+            self.input_idle_ticks = 0;
+        } else {
+            self.input_idle_ticks = self.input_idle_ticks.saturating_add(1);
+        }
+
+        if !self.has_sleeping_mouse && !self.has_sleeping_keyboard {
+            return false;
+        }
+
+        if self
+            .last_trigger
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+        {
+            return false;
+        }
+
+        if self.has_sleeping_mouse && cursor_moved && self.mouse_wake_attempts < 2 {
+            self.mouse_wake_attempts += 1;
+            self.input_wake_attempts = self.input_wake_attempts.max(1);
+            self.last_trigger = Some(now);
+            return true;
+        }
+
+        if (self.has_sleeping_mouse || self.has_sleeping_keyboard)
+            && input_changed
+            && self.input_wake_attempts < 1
+        {
+            self.input_wake_attempts += 1;
+            self.last_trigger = Some(now);
+            return true;
+        }
+
+        false
+    }
+}
+
+fn query_input_snapshot() -> Option<((i32, i32), u32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        let input_time = if GetLastInputInfo(&mut lii).as_bool() {
+            lii.dwTime
+        } else {
+            0
+        };
+        Some(((pt.x, pt.y), input_time))
+    }
+}
+
 struct AppController {
     config: Rc<RefCell<AppConfig>>,
     dock: Rc<DockWindow>,
     all_flyout: Rc<AllDevicesFlyout>,
     tray_menu: Rc<TrayMenuFlyout>,
     poller: Arc<SharedPoller>,
+    wake_monitor: RefCell<WakeActivityMonitor>,
+    initial_poll_done: Cell<bool>,
 }
 
 fn main() {
@@ -176,12 +328,13 @@ fn main() {
     log_msg("D2D ok");
 
     let config = Rc::new(RefCell::new(AppConfig::load()));
+    let cached_devices = load_device_cache();
     let poller = Arc::new(SharedPoller {
         state: Mutex::new(PollerState {
             interval_secs: config.borrow().poll_interval_secs,
             refresh_gen: 0,
         }),
-        latest_devices: Mutex::new(Vec::new()),
+        latest_devices: Mutex::new(cached_devices.clone()),
         wake: Condvar::new(),
     });
 
@@ -289,6 +442,8 @@ fn main() {
         all_flyout: all_flyout.clone(),
         tray_menu: tray_menu.clone(),
         poller: poller.clone(),
+        wake_monitor: RefCell::new(WakeActivityMonitor::new()),
+        initial_poll_done: Cell::new(false),
     });
     let ctrl_ptr = Rc::into_raw(controller.clone());
     unsafe {
@@ -325,12 +480,21 @@ fn main() {
 
     let poller_bg = poller.clone();
     let target_hwnd_val = msg_hwnd.0 as isize;
+    let initial_prev = cached_devices.clone();
     thread::spawn(move || {
-        let mut prev: Vec<DeviceBattery> = Vec::new();
+        let mut prev: Vec<DeviceBattery> = initial_prev;
+        let mut last_cache_save = Instant::now();
         loop {
             let start_gen = poller_bg.state.lock().unwrap().refresh_gen;
             let devs = hid::collect_all_batteries(&prev);
             log_msg(&format!("Collected {} devices: {:?}", devs.len(), devs.iter().map(|d| (&d.name, d.percentage, d.online)).collect::<Vec<_>>()));
+            let state_changed = !devices_display_eq(&prev, &devs);
+            let periodic_save =
+                devs.iter().any(|d| d.online) && last_cache_save.elapsed() >= Duration::from_secs(300);
+            if state_changed || periodic_save {
+                save_device_cache(&devs);
+                last_cache_save = Instant::now();
+            }
             prev = devs.clone();
             *poller_bg.latest_devices.lock().unwrap() = devs;
             unsafe {
@@ -406,7 +570,12 @@ fn main() {
         )
     };
 
-    dock.update_devices(&[], &config.borrow());
+    controller
+        .wake_monitor
+        .borrow_mut()
+        .update_devices(&cached_devices, query_input_snapshot());
+    dock.update_devices(&cached_devices, &config.borrow());
+    all_flyout.update_devices(&cached_devices);
     dock.tick_visibility_and_position();
     log_msg("Entering message loop");
 
@@ -461,9 +630,15 @@ unsafe extern "system" fn host_wnd_proc(
             log_msg("WM_APP_DEVICES_UPDATED start");
             let devs = ctrl.poller.latest_devices.lock().unwrap().clone();
             let cfg = ctrl.config.borrow().clone();
+            ctrl.wake_monitor
+                .borrow_mut()
+                .update_devices(&devs, query_input_snapshot());
             ctrl.dock.update_devices(&devs, &cfg);
             log_msg("WM_APP_DEVICES_UPDATED dock updated");
             ctrl.all_flyout.update_devices(&devs);
+            if !ctrl.initial_poll_done.replace(true) && devs.iter().any(|d| !d.online) {
+                let _ = SetTimer(hwnd, TIMER_FOLLOWUP_REFRESH, 1500, None);
+            }
             log_msg("WM_APP_DEVICES_UPDATED done");
             LRESULT(0)
         }
@@ -481,6 +656,18 @@ unsafe extern "system" fn host_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_VISIBILITY_ID {
                 ctrl.dock.tick_visibility_and_position();
+                ctrl.all_flyout.sync_taskbar_hidden();
+                if let Some((pos, input_time)) = query_input_snapshot() {
+                    if ctrl
+                        .wake_monitor
+                        .borrow_mut()
+                        .tick(Instant::now(), pos, input_time)
+                    {
+                        log_msg("Input activity detected while device sleeping, triggering wake refresh");
+                        ctrl.poller.request_refresh();
+                        let _ = SetTimer(hwnd, TIMER_FOLLOWUP_REFRESH, 1500, None);
+                    }
+                }
             } else if wparam.0 == TIMER_DEBOUNCE_REFRESH {
                 let _ = KillTimer(hwnd, TIMER_DEBOUNCE_REFRESH);
                 ctrl.poller.request_refresh();
@@ -502,5 +689,85 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_dev(category: DeviceCategory, online: bool) -> DeviceBattery {
+        DeviceBattery {
+            id: "dev_1".to_string(),
+            name: "Test Device".to_string(),
+            category,
+            percentage: Some(80),
+            charging: false,
+            online,
+            connection: "2.4G 无线".to_string(),
+            last_seen_online_ts: None,
+        }
+    }
+
+    #[test]
+    fn wake_monitor_triggers_immediately_when_cursor_moves_with_sleeping_mouse() {
+        let mut mon = WakeActivityMonitor::new();
+        let t0 = Instant::now();
+        mon.update_devices(&[mock_dev(DeviceCategory::Mouse, false)], Some(((100, 100), 1000)));
+        assert!(!mon.tick(t0, (100, 100), 1000));
+        assert!(mon.tick(t0 + Duration::from_millis(500), (120, 100), 1500));
+    }
+
+    #[test]
+    fn wake_monitor_triggers_on_click_without_cursor_move() {
+        let mut mon = WakeActivityMonitor::new();
+        let t0 = Instant::now();
+        mon.update_devices(&[mock_dev(DeviceCategory::Mouse, false)], Some(((100, 100), 1000)));
+        assert!(mon.tick(t0 + Duration::from_millis(500), (100, 100), 1500));
+    }
+
+    #[test]
+    fn wake_monitor_does_not_trigger_when_all_devices_online() {
+        let mut mon = WakeActivityMonitor::new();
+        let t0 = Instant::now();
+        mon.update_devices(&[mock_dev(DeviceCategory::Mouse, true)], Some(((100, 100), 1000)));
+        assert!(!mon.tick(t0 + Duration::from_millis(500), (200, 200), 1500));
+    }
+
+    #[test]
+    fn wake_monitor_throttles_continuous_movement_and_rearms_after_idle() {
+        let mut mon = WakeActivityMonitor::new();
+        let t0 = Instant::now();
+        mon.update_devices(&[mock_dev(DeviceCategory::Mouse, false)], Some(((0, 0), 1000)));
+
+        // First movement triggers immediately
+        assert!(mon.tick(t0, (10, 0), 1100));
+        // Within 3s cooldown -> suppressed
+        assert!(!mon.tick(t0 + Duration::from_secs(1), (20, 0), 2100));
+        // Second attempt after 3s cooldown -> allowed
+        assert!(mon.tick(t0 + Duration::from_secs(3), (30, 0), 4100));
+        // Further continuous movement -> throttled (no endless polling)
+        assert!(!mon.tick(t0 + Duration::from_secs(7), (40, 0), 8100));
+
+        // Cursor stays still for 6 ticks (3s)
+        for i in 1..=6 {
+            assert!(!mon.tick(t0 + Duration::from_secs(7) + Duration::from_millis(500 * i), (40, 0), 8100));
+        }
+        // Moving again after idle re-arms and triggers
+        assert!(mon.tick(t0 + Duration::from_secs(11), (50, 0), 12100));
+    }
+
+    #[test]
+    fn wake_monitor_keyboard_typing_does_not_block_subsequent_mouse_move() {
+        let mut mon = WakeActivityMonitor::new();
+        let t0 = Instant::now();
+        mon.update_devices(&[mock_dev(DeviceCategory::Mouse, false)], Some(((100, 100), 1000)));
+
+        // Typing on keyboard (cursor still, input_time changes)
+        assert!(mon.tick(t0, (100, 100), 1500));
+        // More typing after 4s -> does not spam
+        assert!(!mon.tick(t0 + Duration::from_secs(4), (100, 100), 5500));
+        // Then user moves mouse -> triggers immediately!
+        assert!(mon.tick(t0 + Duration::from_secs(5), (150, 100), 6500));
     }
 }

@@ -1,9 +1,9 @@
-use crate::config::{AppConfig, DeviceBattery, DeviceCategory};
+use crate::config::{unix_now_secs, AppConfig, BatteryBarStyle, DeviceBattery, DeviceCategory};
 use crate::ui::d2d::{
-    battery_accent_color, draw_category_icon, draw_chevron_up, draw_text,
-    enable_win11_acrylic_round, fill_rounded, get_system_accent_color, get_window_dpi_scale,
-    is_system_dark_taskbar, measure_text_width, paint_d2d_to_hwnd, rgba, D2dResources,
-    LayeredSurface,
+    battery_accent_color, detect_taskbar_registry_flags, draw_category_icon, draw_chevron_up,
+    draw_text, enable_win11_acrylic_round, fill_rounded, get_system_accent_color,
+    get_window_dpi_scale, is_system_dark_taskbar, is_taskbar_hidden, measure_text_width,
+    paint_d2d_to_hwnd, rgba, D2dResources, LayeredSurface,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, FindWindowW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CREATE, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -31,10 +31,224 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TOOLTIP_DELAY: usize = 3001;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarSize {
+    Default,
+    Small,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct DockSlot {
     pub category: DeviceCategory,
     pub items: Vec<DeviceBattery>,
+}
+
+pub fn resolve_taskbar_size(
+    tray_h_dip: Option<f32>,
+    taskbar_small_icons: Option<u32>,
+    taskbar_si: Option<u32>,
+) -> TaskbarSize {
+    if tray_h_dip.is_some_and(|h| h > 0.0 && h <= 38.0) {
+        TaskbarSize::Small
+    } else if taskbar_small_icons == Some(1) || taskbar_si == Some(0) {
+        TaskbarSize::Small
+    } else {
+        TaskbarSize::Default
+    }
+}
+
+pub fn dock_height_dip(taskbar_size: TaskbarSize, tray_h_dip: Option<f32>) -> f32 {
+    match taskbar_size {
+        TaskbarSize::Default => match tray_h_dip {
+            Some(h) if h > 0.0 && h < 40.0 => (h - 2.0).max(26.0),
+            _ => 40.0,
+        },
+        TaskbarSize::Small => match tray_h_dip {
+            Some(h) if h > 0.0 => (h - 2.0).clamp(26.0, 32.0),
+            _ => 30.0,
+        },
+    }
+}
+
+pub fn max_bars_per_slot(style: BatteryBarStyle, taskbar_size: TaskbarSize) -> usize {
+    match (style, taskbar_size) {
+        (BatteryBarStyle::Horizontal, TaskbarSize::Default) => 3,
+        (BatteryBarStyle::Horizontal, TaskbarSize::Small) => 2,
+        (BatteryBarStyle::Vertical, _) => 3,
+    }
+}
+
+pub fn compute_has_more(
+    total_devices: usize,
+    all_slots_len: usize,
+    visible_slots: &[DockSlot],
+    style: BatteryBarStyle,
+    taskbar_size: TaskbarSize,
+) -> bool {
+    let max_bars = max_bars_per_slot(style, taskbar_size);
+    total_devices > 4
+        || all_slots_len > 4
+        || visible_slots.iter().any(|s| s.items.len() > max_bars)
+}
+
+#[derive(Clone, Copy)]
+struct VerticalSlotMetrics {
+    pad_l: f32,
+    bar_w: f32,
+    bar_step: f32,
+    bar_to_icon: f32,
+    icon_size: f32,
+    icon_to_pct: f32,
+    pct_w: f32,
+    pad_r: f32,
+}
+
+fn vertical_slot_metrics(taskbar_size: TaskbarSize) -> VerticalSlotMetrics {
+    match taskbar_size {
+        TaskbarSize::Default => VerticalSlotMetrics {
+            pad_l: 8.0,
+            bar_w: 2.6,
+            bar_step: 4.8,
+            bar_to_icon: 5.5,
+            icon_size: 20.0,
+            icon_to_pct: 6.0,
+            pct_w: 46.0,
+            pad_r: 7.0,
+        },
+        TaskbarSize::Small => VerticalSlotMetrics {
+            pad_l: 7.0,
+            bar_w: 2.4,
+            bar_step: 4.4,
+            bar_to_icon: 5.0,
+            icon_size: 16.0,
+            icon_to_pct: 5.0,
+            pct_w: 42.0,
+            pad_r: 6.0,
+        },
+    }
+}
+
+pub struct DockLayout {
+    pub h_dip: f32,
+    pub w_dip: f32,
+    pub slot_rects: Vec<(f32, f32)>,
+    pub more_rect: Option<(f32, f32)>,
+}
+
+pub fn compute_dock_layout(
+    slots: &[DockSlot],
+    has_more: bool,
+    style: BatteryBarStyle,
+    taskbar_size: TaskbarSize,
+    h_dip: f32,
+) -> DockLayout {
+    if slots.is_empty() {
+        return DockLayout {
+            h_dip,
+            w_dip: 1.0,
+            slot_rects: Vec::new(),
+            more_rect: None,
+        };
+    }
+
+    let pad_x = 4.0_f32;
+    let slot_gap = 4.0_f32;
+    let more_w = if taskbar_size == TaskbarSize::Small {
+        24.0_f32
+    } else {
+        28.0_f32
+    };
+    let vm = vertical_slot_metrics(taskbar_size);
+
+    let mut slot_rects = Vec::with_capacity(slots.len());
+    let mut x = pad_x;
+    for (idx, slot) in slots.iter().enumerate() {
+        if idx > 0 {
+            x += slot_gap;
+        }
+        let slot_w = match style {
+            BatteryBarStyle::Horizontal => match taskbar_size {
+                TaskbarSize::Default => 96.0_f32,
+                TaskbarSize::Small => 90.0_f32,
+            },
+            BatteryBarStyle::Vertical => {
+                let bar_count = slot.items.len().clamp(1, 3);
+                let bars_w = vm.bar_w + (bar_count - 1) as f32 * vm.bar_step;
+                (vm.pad_l
+                    + bars_w
+                    + vm.bar_to_icon
+                    + vm.icon_size
+                    + vm.icon_to_pct
+                    + vm.pct_w
+                    + vm.pad_r)
+                    .round()
+            }
+        };
+        slot_rects.push((x, slot_w));
+        x += slot_w;
+    }
+
+    let more_rect = if has_more {
+        x += slot_gap;
+        let mr = (x, more_w);
+        x += more_w;
+        Some(mr)
+    } else {
+        None
+    };
+
+    DockLayout {
+        h_dip,
+        w_dip: x + pad_x,
+        slot_rects,
+        more_rect,
+    }
+}
+
+fn detect_taskbar_metrics(fallback_hwnd: HWND) -> (TaskbarSize, f32) {
+    let tray_h_dip = unsafe {
+        let taskbar_name = to_wide("Shell_TrayWnd");
+        if let Ok(tray) = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null()) {
+            let mut rc = RECT::default();
+            if !tray.is_invalid() && GetWindowRect(tray, &mut rc).is_ok() && rc.bottom > rc.top {
+                let mut scale = get_window_dpi_scale(tray);
+                if scale <= 0.0 {
+                    scale = get_window_dpi_scale(fallback_hwnd);
+                }
+                Some((rc.bottom - rc.top) as f32 / scale.max(1.0))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let (small_icons, taskbar_si) = detect_taskbar_registry_flags();
+    let size = resolve_taskbar_size(tray_h_dip, small_icons, taskbar_si);
+    (size, dock_height_dip(size, tray_h_dip))
+}
+
+pub fn select_dock_devices(devices: &[DeviceBattery], now_ts: u64) -> Vec<DeviceBattery> {
+    let mut filtered: Vec<DeviceBattery> = devices
+        .iter()
+        .filter(|d| d.should_show_in_dock(now_ts))
+        .cloned()
+        .collect();
+    filtered.sort_by_key(|d| !d.online);
+    filtered
+}
+
+fn slots_display_eq(a: &[DockSlot], b: &[DockSlot]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(sa, sb)| {
+            sa.category == sb.category
+                && sa.items.len() == sb.items.len()
+                && sa
+                    .items
+                    .iter()
+                    .zip(sb.items.iter())
+                    .all(|(da, db)| da.display_eq(db))
+        })
 }
 
 pub fn build_tooltip_lines(slot: &DockSlot) -> Vec<String> {
@@ -241,6 +455,7 @@ pub struct DockState {
     pub hwnd: HWND,
     pub d2d: Rc<D2dResources>,
     pub slots: Vec<DockSlot>,
+    pub all_slots_len: usize,
     pub total_devices: usize,
     pub has_more: bool,
     pub hover_idx: Option<usize>, // 0..slots.len() for slots, slots.len() for more btn
@@ -248,6 +463,10 @@ pub struct DockState {
     pub last_dark: bool,
     pub use_system_accent: bool,
     pub last_accent_rgb: (u8, u8, u8),
+    pub bar_style: BatteryBarStyle,
+    pub taskbar_size: TaskbarSize,
+    pub taskbar_hidden: bool,
+    pub h_dip: f32,
     pub has_rendered: bool,
     pub on_open_all: Rc<dyn Fn()>,
     #[allow(dead_code)]
@@ -257,23 +476,25 @@ pub struct DockState {
     pub dock_rect_screen: RECT,
 }
 
+fn current_layout(st: &DockState) -> DockLayout {
+    compute_dock_layout(&st.slots, st.has_more, st.bar_style, st.taskbar_size, st.h_dip)
+}
+
 fn slot_screen_rect(st: &DockState, idx: usize, scale: f32) -> Option<(i32, i32)> {
-    let slot_w = 96.0_f32;
-    let gap = 4.0_f32;
-    let pad_x = 4.0_f32;
-    if idx < st.slots.len() {
-        let left_dip = pad_x + (idx as f32) * (slot_w + gap);
+    let layout = current_layout(st);
+    if let Some(&(left_dip, slot_w_dip)) = layout.slot_rects.get(idx) {
         return Some((
             st.dock_rect_screen.left + (left_dip * scale).round() as i32,
-            (slot_w * scale).round() as i32,
+            (slot_w_dip * scale).round() as i32,
         ));
     }
-    if st.has_more && idx == st.slots.len() {
-        let left_dip = pad_x + (st.slots.len() as f32) * (slot_w + gap);
-        return Some((
-            st.dock_rect_screen.left + (left_dip * scale).round() as i32,
-            (28.0 * scale).round() as i32,
-        ));
+    if idx == st.slots.len() {
+        if let Some((left_dip, more_w_dip)) = layout.more_rect {
+            return Some((
+                st.dock_rect_screen.left + (left_dip * scale).round() as i32,
+                (more_w_dip * scale).round() as i32,
+            ));
+        }
     }
     None
 }
@@ -337,6 +558,7 @@ impl DockWindow {
                 hwnd: HWND::default(),
                 d2d,
                 slots: Vec::new(),
+                all_slots_len: 0,
                 total_devices: 0,
                 has_more: false,
                 hover_idx: None,
@@ -344,6 +566,10 @@ impl DockWindow {
                 last_dark: false,
                 use_system_accent: true,
                 last_accent_rgb: (0, 0, 0),
+                bar_style: BatteryBarStyle::Horizontal,
+                taskbar_size: TaskbarSize::Default,
+                taskbar_hidden: false,
+                h_dip: 40.0,
                 has_rendered: false,
                 on_open_all,
                 on_refresh,
@@ -375,13 +601,21 @@ impl DockWindow {
         }
     }
 
+    fn hide_dock_and_tooltip(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TOOLTIP_DELAY);
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        let mut st = self.state.borrow_mut();
+        st.hover_idx = None;
+        st.tooltip.hide();
+    }
+
     pub fn update_devices(&self, devices: &[DeviceBattery], cfg: &AppConfig) {
-        // Dock 栏目仅展示当前活跃（在线）的外设
-        let filtered: Vec<DeviceBattery> = devices
-            .iter()
-            .filter(|d| d.online)
-            .cloned()
-            .collect();
+        // Dock 栏目展示当前在线外设 + 24h 内短离线外设（在线设备优先排在前面）
+        let filtered = select_dock_devices(devices, unix_now_secs());
 
         let total_devices = filtered.len();
         let mut slots: Vec<DockSlot> = Vec::new();
@@ -406,10 +640,20 @@ impl DockWindow {
             }
         }
 
-        let has_more = total_devices > 4 || slots.len() > 4;
+        let all_slots_len = slots.len();
         if slots.len() > 4 {
             slots.truncate(4);
         }
+
+        let taskbar_hidden = is_taskbar_hidden();
+        let (taskbar_size, h_dip) = detect_taskbar_metrics(self.hwnd);
+        let has_more = compute_has_more(
+            total_devices,
+            all_slots_len,
+            &slots,
+            cfg.battery_bar_style,
+            taskbar_size,
+        );
 
         let dark = is_system_dark_taskbar();
         let accent_rgb = if cfg.use_system_accent {
@@ -425,21 +669,35 @@ impl DockWindow {
         {
             let mut st = self.state.borrow_mut();
             if st.has_rendered
-                && st.slots == slots
+                && slots_display_eq(&st.slots, &slots)
+                && st.all_slots_len == all_slots_len
                 && st.has_more == has_more
                 && st.last_dark == dark
                 && st.use_system_accent == cfg.use_system_accent
                 && st.last_accent_rgb == accent_rgb
+                && st.bar_style == cfg.battery_bar_style
+                && st.taskbar_size == taskbar_size
+                && st.taskbar_hidden == taskbar_hidden
+                && (st.h_dip - h_dip).abs() < 0.1
             {
                 return;
             }
             st.slots = slots;
+            st.all_slots_len = all_slots_len;
             st.total_devices = total_devices;
             st.has_more = has_more;
             st.last_dark = dark;
             st.use_system_accent = cfg.use_system_accent;
             st.last_accent_rgb = accent_rgb;
+            st.bar_style = cfg.battery_bar_style;
+            st.taskbar_size = taskbar_size;
+            st.taskbar_hidden = taskbar_hidden;
+            st.h_dip = h_dip;
             st.has_rendered = true;
+        }
+        if taskbar_hidden {
+            self.hide_dock_and_tooltip();
+            return;
         }
         self.render_and_position();
         let (tip_visible, hover_idx, is_open_cb) = {
@@ -460,6 +718,13 @@ impl DockWindow {
     }
 
     pub fn tick_visibility_and_position(&self) {
+        let taskbar_hidden = is_taskbar_hidden();
+        self.state.borrow_mut().taskbar_hidden = taskbar_hidden;
+        if taskbar_hidden {
+            self.hide_dock_and_tooltip();
+            return;
+        }
+
         unsafe {
             let taskbar_name = to_wide("Shell_TrayWnd");
             let Ok(tray) = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null()) else {
@@ -469,31 +734,81 @@ impl DockWindow {
                 return;
             }
 
-            if !IsWindowVisible(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            if self.state.borrow().slots.is_empty() {
+                if IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                return;
+            }
+
+            let (taskbar_size, h_dip) = detect_taskbar_metrics(self.hwnd);
+            let mut need_rerender = !IsWindowVisible(self.hwnd).as_bool();
+            {
+                let mut st = self.state.borrow_mut();
+                if st.taskbar_size != taskbar_size || (st.h_dip - h_dip).abs() >= 0.1 {
+                    st.taskbar_size = taskbar_size;
+                    st.h_dip = h_dip;
+                    st.has_more = compute_has_more(
+                        st.total_devices,
+                        st.all_slots_len,
+                        &st.slots,
+                        st.bar_style,
+                        taskbar_size,
+                    );
+                    need_rerender = true;
+                }
+            }
+            if !need_rerender {
+                let mut rc = RECT::default();
+                if GetWindowRect(tray, &mut rc).is_ok() {
+                    let scale = get_window_dpi_scale(self.hwnd);
+                    let px_h = (h_dip * scale).ceil() as i32;
+                    let tray_h = rc.bottom - rc.top;
+                    let expected_x = rc.left + (8.0 * scale) as i32;
+                    let expected_y = rc.top + (tray_h - px_h) / 2;
+                    let cur_rect = self.state.borrow().dock_rect_screen;
+                    if cur_rect.left != expected_x
+                        || cur_rect.top != expected_y
+                        || (cur_rect.bottom - cur_rect.top) != px_h
+                    {
+                        need_rerender = true;
+                    }
+                }
+            }
+            if need_rerender {
                 self.render_and_position();
             }
 
-            // 检测前台窗口是否为全屏游戏/视频（排除桌面 Progman/WorkerW 与任务栏）
+            // 检测前台窗口是否为同一显示器上的全屏游戏/视频（排除桌面与任务栏相关窗口）
             let fg = GetForegroundWindow();
             let mut is_fullscreen = false;
-            if !fg.is_invalid() && fg != self.hwnd && fg != tray {
+            if !fg.is_invalid()
+                && fg != self.hwnd
+                && fg != tray
+                && IsWindowVisible(fg).as_bool()
+                && !IsIconic(fg).as_bool()
+            {
                 let mut cls = [0u16; 64];
                 let len = GetClassNameW(fg, &mut cls) as usize;
                 let cls_name = String::from_utf16_lossy(&cls[..len]);
                 if cls_name != "Progman"
                     && cls_name != "WorkerW"
                     && cls_name != "Shell_TrayWnd"
+                    && cls_name != "Shell_SecondaryTrayWnd"
+                    && cls_name != "NotifyIconOverflowWindow"
+                    && cls_name != "Windows.UI.Core.CoreWindow"
                 {
-                    let mut wrc = RECT::default();
-                    if GetWindowRect(fg, &mut wrc).is_ok() {
-                        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-                        let mut mi = MONITORINFO {
-                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                            if wrc.left <= mi.rcMonitor.left
+                    let tray_mon = MonitorFromWindow(tray, MONITOR_DEFAULTTOPRIMARY);
+                    let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+                    if fg_mon == tray_mon {
+                        let mut wrc = RECT::default();
+                        if GetWindowRect(fg, &mut wrc).is_ok() {
+                            let mut mi = MONITORINFO {
+                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+                            if GetMonitorInfoW(fg_mon, &mut mi).as_bool()
+                                && wrc.left <= mi.rcMonitor.left
                                 && wrc.top <= mi.rcMonitor.top
                                 && wrc.right >= mi.rcMonitor.right
                                 && wrc.bottom >= mi.rcMonitor.bottom
@@ -536,24 +851,17 @@ impl DockWindow {
     }
 
     pub fn render_and_position(&self) {
-        let st = self.state.borrow();
-        let scale = get_window_dpi_scale(self.hwnd);
-
-        let slot_w_dip = 96.0_f32;
-        let slot_gap_dip = 4.0_f32;
-        let more_w_dip = if st.has_more { 28.0_f32 } else { 0.0_f32 };
-        let pad_x_dip = 4.0_f32;
-        let h_dip = 40.0_f32;
-
-        let count = st.slots.len();
-        let w_dip = if count == 0 {
-            1.0_f32
-        } else {
-            pad_x_dip * 2.0
-                + (count as f32) * slot_w_dip
-                + ((count.saturating_sub(1)) as f32) * slot_gap_dip
-                + if st.has_more { slot_gap_dip + more_w_dip } else { 0.0 }
+        if self.state.borrow().taskbar_hidden {
+            self.hide_dock_and_tooltip();
+            return;
+        }
+        let (layout, count) = {
+            let st = self.state.borrow();
+            (current_layout(&st), st.slots.len())
         };
+        let scale = get_window_dpi_scale(self.hwnd);
+        let h_dip = layout.h_dip;
+        let w_dip = layout.w_dip;
 
         let px_w = (w_dip * scale).ceil().max(4.0) as i32;
         let px_h = (h_dip * scale).ceil() as i32;
@@ -576,7 +884,6 @@ impl DockWindow {
             }
         };
 
-        drop(st);
         {
             let mut st_mut = self.state.borrow_mut();
             st_mut.dock_rect_screen = RECT {
@@ -585,6 +892,15 @@ impl DockWindow {
                 right: dst_x + px_w,
                 bottom: dst_y + px_h,
             };
+        }
+
+        if count == 0 {
+            unsafe {
+                if IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            return;
         }
 
         let st = self.state.borrow();
@@ -626,31 +942,25 @@ impl DockWindow {
             let Ok(dim_brush) = rt.CreateSolidColorBrush(&dim_col, None) else { return; };
             let Ok(track_brush) = rt.CreateSolidColorBrush(&track_col, None) else { return; };
             let Ok(hover_brush) = rt.CreateSolidColorBrush(&hover_col, None) else { return; };
+            let warn_col = if dark {
+                rgba(255, 153, 164, 1.0)
+            } else {
+                rgba(196, 43, 28, 1.0)
+            };
+            let warn_brush = rt.CreateSolidColorBrush(&warn_col, None).ok();
 
-            let mut x = pad_x_dip;
+            let max_bars = max_bars_per_slot(st.bar_style, st.taskbar_size);
+            let vm = vertical_slot_metrics(st.taskbar_size);
+
             for (idx, slot) in st.slots.iter().enumerate() {
+                let Some(&(x, slot_w_dip)) = layout.slot_rects.get(idx) else { continue };
                 if st.hover_idx == Some(idx) {
                     fill_rounded(rt, x, 2.0, x + slot_w_dip, h_dip - 2.0, 4.0, &hover_brush);
                 }
 
                 let primary = &slot.items[0];
-                let is_any_online = slot.items.iter().any(|d| d.online || d.percentage.is_some());
+                let is_any_online = slot.items.iter().any(|d| d.online);
                 let icon_brush = if is_any_online { &text_brush } else { &dim_brush };
-
-                // 左侧大图标（20x20，垂直居中）
-                draw_category_icon(rt, slot.category, x + 8.0, (h_dip - 20.0) / 2.0, 20.0, icon_brush);
-
-                // 右侧区域：上方百分比数字 + 下方上下堆叠的长细线（复刻图二结构）
-                let right_x = x + 34.0;
-                let right_end = x + slot_w_dip - 8.0;
-                let line_w = right_end - right_x;
-
-                let line_count = slot.items.len().min(3);
-                let (txt_top, txt_bot, mut line_y, line_h, line_step) = match line_count {
-                    1 => (6.0, 23.0, 26.5, 2.5, 4.5),
-                    2 => (4.0, 20.0, 23.5, 2.5, 4.5),
-                    _ => (3.0, 18.0, 21.0, 2.0, 4.0),
-                };
 
                 let pct_text = match primary.percentage {
                     Some(p) => {
@@ -662,73 +972,182 @@ impl DockWindow {
                     }
                     None => "--%".to_string(),
                 };
-                let pct_rect = D2D_RECT_F {
-                    left: right_x,
-                    top: txt_top,
-                    right: right_end,
-                    bottom: txt_bot,
-                };
                 let low_warn = slot
                     .items
                     .iter()
                     .any(|d| d.online && d.percentage.map(|p| p <= 15).unwrap_or(false));
-                if low_warn {
-                    let warn_col = if dark {
-                        rgba(255, 153, 164, 1.0)
-                    } else {
-                        rgba(196, 43, 28, 1.0)
-                    };
-                    if let Ok(warn_brush) = rt.CreateSolidColorBrush(&warn_col, None) {
-                        draw_text(rt, &st.d2d.text_13_bold, &pct_text, pct_rect, &warn_brush, 0);
-                    }
+                let pct_brush = if low_warn {
+                    warn_brush.as_ref().unwrap_or(icon_brush)
                 } else {
-                    draw_text(rt, &st.d2d.text_13_bold, &pct_text, pct_rect, icon_brush, 0);
-                }
+                    icon_brush
+                };
 
-                // 底部长细线：支持同品类多设备上下垂直堆叠
-                for dev in slot.items.iter().take(3) {
-                    fill_rounded(
-                        rt,
-                        right_x,
-                        line_y,
-                        right_end,
-                        line_y + line_h,
-                        line_h / 2.0,
-                        &track_brush,
-                    );
-                    if let Some(pct) = dev.percentage {
-                        let fill_w = (line_w * (pct as f32 / 100.0)).max(3.0);
-                        let col = battery_accent_color(
-                            Some(pct),
-                            dev.charging,
-                            dev.online,
-                            dark,
-                            st.use_system_accent,
+                match st.bar_style {
+                    BatteryBarStyle::Horizontal => {
+                        let (icon_size, icon_pad_l, right_offset, pad_r, pct_fmt) =
+                            match st.taskbar_size {
+                                TaskbarSize::Default => (20.0_f32, 8.0_f32, 34.0_f32, 8.0_f32, &st.d2d.text_13_bold),
+                                TaskbarSize::Small => (16.0_f32, 7.0_f32, 28.0_f32, 7.0_f32, &st.d2d.text_11_bold),
+                            };
+
+                        draw_category_icon(
+                            rt,
+                            slot.category,
+                            x + icon_pad_l,
+                            (h_dip - icon_size) / 2.0,
+                            icon_size,
+                            icon_brush,
                         );
-                        if let Ok(acc_brush) = rt.CreateSolidColorBrush(&col, None) {
+
+                        let right_x = x + right_offset;
+                        let right_end = x + slot_w_dip - pad_r;
+                        let line_w = right_end - right_x;
+
+                        let line_count = slot.items.len().min(max_bars);
+                        let (txt_top, txt_bot, mut line_y, line_h, line_step) =
+                            match st.taskbar_size {
+                                TaskbarSize::Default => match line_count {
+                                    1 => (6.0, 23.0, 26.5, 2.5, 4.5),
+                                    2 => (4.0, 20.0, 23.5, 2.5, 4.5),
+                                    _ => (3.0, 18.0, 21.0, 2.0, 4.0),
+                                },
+                                TaskbarSize::Small => match line_count {
+                                    1 => {
+                                        let top_y = ((h_dip - 18.7) / 2.0).max(2.0);
+                                        (top_y, top_y + 14.0, top_y + 16.5, 2.2, 4.0)
+                                    }
+                                    _ => {
+                                        let top_y = ((h_dip - 22.0) / 2.0).max(2.0);
+                                        (top_y, top_y + 14.0, top_y + 16.0, 2.0, 4.0)
+                                    }
+                                },
+                            };
+
+                        let pct_rect = D2D_RECT_F {
+                            left: right_x,
+                            top: txt_top,
+                            right: right_end,
+                            bottom: txt_bot,
+                        };
+                        draw_text(rt, pct_fmt, &pct_text, pct_rect, pct_brush, 0);
+
+                        for dev in slot.items.iter().take(max_bars) {
                             fill_rounded(
                                 rt,
                                 right_x,
                                 line_y,
-                                right_x + fill_w,
+                                right_end,
                                 line_y + line_h,
                                 line_h / 2.0,
-                                &acc_brush,
+                                &track_brush,
                             );
+                            if let Some(pct) = dev.percentage {
+                                let fill_w = (line_w * (pct as f32 / 100.0)).clamp(3.0, line_w);
+                                let col = battery_accent_color(
+                                    Some(pct),
+                                    dev.charging,
+                                    dev.online,
+                                    dark,
+                                    st.use_system_accent,
+                                );
+                                if let Ok(acc_brush) = rt.CreateSolidColorBrush(&col, None) {
+                                    fill_rounded(
+                                        rt,
+                                        right_x,
+                                        line_y,
+                                        right_x + fill_w,
+                                        line_y + line_h,
+                                        line_h / 2.0,
+                                        &acc_brush,
+                                    );
+                                }
+                            }
+                            line_y += line_step;
                         }
                     }
-                    line_y += line_step;
-                }
+                    BatteryBarStyle::Vertical => {
+                        let bar_count = slot.items.len().clamp(1, max_bars);
+                        let bar_h = vm.icon_size;
+                        let bar_top = (h_dip - bar_h) / 2.0;
+                        let bar_bot = bar_top + bar_h;
+                        let bars_right = x + vm.pad_l + vm.bar_w + ((bar_count - 1) as f32) * vm.bar_step;
 
-                x += slot_w_dip + slot_gap_dip;
+                        // 从右往左依次绘制竖向电量条（主设备最靠近图标，新增设备向左依次排开）
+                        for (i, dev) in slot.items.iter().take(max_bars).enumerate() {
+                            let bar_r = bars_right - (i as f32) * vm.bar_step;
+                            let bar_l = bar_r - vm.bar_w;
+                            fill_rounded(
+                                rt,
+                                bar_l,
+                                bar_top,
+                                bar_r,
+                                bar_bot,
+                                vm.bar_w / 2.0,
+                                &track_brush,
+                            );
+                            if let Some(pct) = dev.percentage {
+                                let fill_h = (bar_h * (pct as f32 / 100.0)).clamp(3.0, bar_h);
+                                let col = battery_accent_color(
+                                    Some(pct),
+                                    dev.charging,
+                                    dev.online,
+                                    dark,
+                                    st.use_system_accent,
+                                );
+                                if let Ok(acc_brush) = rt.CreateSolidColorBrush(&col, None) {
+                                    fill_rounded(
+                                        rt,
+                                        bar_l,
+                                        bar_bot - fill_h,
+                                        bar_r,
+                                        bar_bot,
+                                        vm.bar_w / 2.0,
+                                        &acc_brush,
+                                    );
+                                }
+                            }
+                        }
+
+                        let icon_x = bars_right + vm.bar_to_icon;
+                        let icon_y = (h_dip - vm.icon_size) / 2.0;
+                        draw_category_icon(
+                            rt,
+                            slot.category,
+                            icon_x,
+                            icon_y,
+                            vm.icon_size,
+                            icon_brush,
+                        );
+
+                        let pct_fmt = match st.taskbar_size {
+                            TaskbarSize::Default => &st.d2d.text_13_bold,
+                            TaskbarSize::Small => &st.d2d.text_12_bold,
+                        };
+                        let pct_rect = D2D_RECT_F {
+                            left: icon_x + vm.icon_size + vm.icon_to_pct,
+                            top: 0.0,
+                            right: x + slot_w_dip - vm.pad_r,
+                            bottom: h_dip,
+                        };
+                        draw_text(rt, pct_fmt, &pct_text, pct_rect, pct_brush, 0);
+                    }
+                }
             }
 
-            if st.has_more {
+            if let Some((more_x, more_w_dip)) = layout.more_rect {
                 let more_idx = st.slots.len();
                 if st.hover_idx == Some(more_idx) {
-                    fill_rounded(rt, x, 2.0, x + more_w_dip, h_dip - 2.0, 4.0, &hover_brush);
+                    fill_rounded(
+                        rt,
+                        more_x,
+                        2.0,
+                        more_x + more_w_dip,
+                        h_dip - 2.0,
+                        4.0,
+                        &hover_brush,
+                    );
                 }
-                draw_chevron_up(rt, x + more_w_dip / 2.0, h_dip / 2.0, &text_brush);
+                draw_chevron_up(rt, more_x + more_w_dip / 2.0, h_dip / 2.0, &text_brush);
             }
         });
 
@@ -738,11 +1157,11 @@ impl DockWindow {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                dst_x,
-                dst_y,
-                px_w,
-                px_h,
-                SWP_NOACTIVATE,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
@@ -750,17 +1169,16 @@ impl DockWindow {
 
 fn hit_test_slot(st: &DockState, x_px: i32, scale: f32) -> Option<usize> {
     let x = x_px as f32 / scale;
-    let slot_w = 96.0_f32;
-    let gap = 4.0_f32;
-    let mut cur = 4.0_f32;
-    for i in 0..st.slots.len() {
-        if x >= cur && x <= cur + slot_w {
+    let layout = current_layout(st);
+    for (i, &(left, width)) in layout.slot_rects.iter().enumerate() {
+        if x >= left && x <= left + width {
             return Some(i);
         }
-        cur += slot_w + gap;
     }
-    if st.has_more && x >= cur && x <= cur + 28.0 {
-        return Some(st.slots.len());
+    if let Some((left, width)) = layout.more_rect {
+        if x >= left && x <= left + width {
+            return Some(st.slots.len());
+        }
     }
     None
 }
@@ -895,7 +1313,13 @@ unsafe extern "system" fn dock_wnd_proc(
 mod tests {
     use super::*;
 
-    fn make_dev(name: &str, percentage: Option<u8>, charging: bool, online: bool) -> DeviceBattery {
+    fn make_dev(
+        name: &str,
+        percentage: Option<u8>,
+        charging: bool,
+        online: bool,
+        last_seen_online_ts: Option<u64>,
+    ) -> DeviceBattery {
         DeviceBattery {
             id: name.to_string(),
             name: name.to_string(),
@@ -904,6 +1328,7 @@ mod tests {
             charging,
             online,
             connection: "2.4G".to_string(),
+            last_seen_online_ts,
         }
     }
 
@@ -911,7 +1336,7 @@ mod tests {
     fn build_tooltip_lines_formats_plain_name_and_percentage_only() {
         let single_charging = DockSlot {
             category: DeviceCategory::Mouse,
-            items: vec![make_dev("Razer Viper V3 Pro", Some(86), true, true)],
+            items: vec![make_dev("Razer Viper V3 Pro", Some(86), true, true, Some(100))],
         };
         assert_eq!(
             build_tooltip_lines(&single_charging),
@@ -921,9 +1346,9 @@ mod tests {
         let merged = DockSlot {
             category: DeviceCategory::Mouse,
             items: vec![
-                make_dev("Razer Viper V3 Pro", Some(86), false, true),
-                make_dev("G Pro X Superlight", Some(48), true, true),
-                make_dev("Unknown Mouse", None, false, true),
+                make_dev("Razer Viper V3 Pro", Some(86), false, true, Some(100)),
+                make_dev("G Pro X Superlight", Some(48), true, true, Some(100)),
+                make_dev("Unknown Mouse", None, false, true, Some(100)),
             ],
         };
         assert_eq!(
@@ -934,5 +1359,110 @@ mod tests {
                 "Unknown Mouse --%".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn select_dock_devices_keeps_online_and_short_offline_sorted_online_first() {
+        let now = 1_700_100_000;
+        let devs = vec![
+            make_dev("Short Offline Mouse", Some(60), false, false, Some(now - 3600)),
+            make_dev(
+                "Long Offline Mouse",
+                Some(50),
+                false,
+                false,
+                Some(now - crate::config::SHORT_OFFLINE_SECS - 10),
+            ),
+            make_dev("Never Seen Mouse", Some(40), false, false, None),
+            make_dev("Online Mouse", Some(90), true, true, Some(now)),
+        ];
+
+        let selected = select_dock_devices(&devs, now);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].name, "Online Mouse");
+        assert!(selected[0].online);
+        assert_eq!(selected[1].name, "Short Offline Mouse");
+        assert!(!selected[1].online);
+    }
+
+    #[test]
+    fn resolve_taskbar_size_handles_win10_and_win11_modes() {
+        // Win11 默认 (48 DIP) / Win10 默认 (40 DIP) / Win11 大任务栏 (56 DIP)
+        assert_eq!(resolve_taskbar_size(Some(48.0), Some(0), None), TaskbarSize::Default);
+        assert_eq!(resolve_taskbar_size(Some(40.0), None, None), TaskbarSize::Default);
+        assert_eq!(resolve_taskbar_size(Some(56.0), None, Some(2)), TaskbarSize::Default);
+
+        // Win10 小任务栏 (30 DIP) / Win11 TaskbarSi=0 (32 DIP)
+        assert_eq!(resolve_taskbar_size(Some(30.0), Some(1), None), TaskbarSize::Small);
+        assert_eq!(resolve_taskbar_size(Some(32.0), None, Some(0)), TaskbarSize::Small);
+        assert_eq!(resolve_taskbar_size(Some(36.0), None, None), TaskbarSize::Small);
+
+        // Win11 原生「显示较小的任务栏按钮」TaskbarSmallIcons=1（高度仍为 48 DIP）
+        assert_eq!(resolve_taskbar_size(Some(48.0), Some(1), None), TaskbarSize::Small);
+        // TaskbarSi=0 即使无法获取高度也判为 Small
+        assert_eq!(resolve_taskbar_size(None, None, Some(0)), TaskbarSize::Small);
+    }
+
+    #[test]
+    fn dock_height_dip_clamps_appropriately_for_default_and_small() {
+        assert_eq!(dock_height_dip(TaskbarSize::Default, Some(48.0)), 40.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Default, Some(40.0)), 40.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Default, Some(39.0)), 37.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Default, None), 40.0);
+
+        assert_eq!(dock_height_dip(TaskbarSize::Small, Some(30.0)), 28.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Small, Some(32.0)), 30.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Small, Some(36.0)), 32.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Small, Some(48.0)), 32.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Small, Some(24.0)), 26.0);
+        assert_eq!(dock_height_dip(TaskbarSize::Small, None), 30.0);
+    }
+
+    #[test]
+    fn max_bars_per_slot_matches_style_and_taskbar_size_rules() {
+        assert_eq!(max_bars_per_slot(BatteryBarStyle::Horizontal, TaskbarSize::Default), 3);
+        assert_eq!(max_bars_per_slot(BatteryBarStyle::Horizontal, TaskbarSize::Small), 2);
+        assert_eq!(max_bars_per_slot(BatteryBarStyle::Vertical, TaskbarSize::Default), 3);
+        assert_eq!(max_bars_per_slot(BatteryBarStyle::Vertical, TaskbarSize::Small), 3);
+    }
+
+    #[test]
+    fn compute_has_more_triggers_when_merged_slot_exceeds_max_bars() {
+        let slot_3 = DockSlot {
+            category: DeviceCategory::Mouse,
+            items: vec![
+                make_dev("M1", Some(90), false, true, None),
+                make_dev("M2", Some(70), false, true, None),
+                make_dev("M3", Some(50), false, true, None),
+            ],
+        };
+        let slots = vec![slot_3];
+
+        assert!(!compute_has_more(3, 1, &slots, BatteryBarStyle::Horizontal, TaskbarSize::Default));
+        assert!(compute_has_more(3, 1, &slots, BatteryBarStyle::Horizontal, TaskbarSize::Small));
+        assert!(!compute_has_more(3, 1, &slots, BatteryBarStyle::Vertical, TaskbarSize::Default));
+        assert!(!compute_has_more(3, 1, &slots, BatteryBarStyle::Vertical, TaskbarSize::Small));
+    }
+
+    #[test]
+    fn compute_dock_layout_grows_vertical_slot_width_up_to_3_bars() {
+        let make_slot = |n: usize| DockSlot {
+            category: DeviceCategory::Mouse,
+            items: (0..n)
+                .map(|i| make_dev(&format!("M{i}"), Some(80), false, true, None))
+                .collect(),
+        };
+
+        for tb_size in [TaskbarSize::Default, TaskbarSize::Small] {
+            let h = dock_height_dip(tb_size, None);
+            let w1 = compute_dock_layout(&[make_slot(1)], false, BatteryBarStyle::Vertical, tb_size, h).slot_rects[0].1;
+            let w2 = compute_dock_layout(&[make_slot(2)], false, BatteryBarStyle::Vertical, tb_size, h).slot_rects[0].1;
+            let w3 = compute_dock_layout(&[make_slot(3)], false, BatteryBarStyle::Vertical, tb_size, h).slot_rects[0].1;
+            let w4 = compute_dock_layout(&[make_slot(4)], true, BatteryBarStyle::Vertical, tb_size, h).slot_rects[0].1;
+
+            assert!(w1 < w2);
+            assert!(w2 < w3);
+            assert_eq!(w3, w4);
+        }
     }
 }

@@ -61,6 +61,7 @@ pub fn probe_gamepads(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
                 charging,
                 online,
                 connection: if online { "2.4G 无线" } else { "2.4G 接收器待机" }.to_string(),
+                last_seen_online_ts: None,
             });
         }
     }
@@ -94,6 +95,7 @@ pub fn probe_gamepads(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
                     charging,
                     online: true,
                     connection: if charging { "有线" } else { "无线" }.to_string(),
+                    last_seen_online_ts: None,
                 });
             }
         }
