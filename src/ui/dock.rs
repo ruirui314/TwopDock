@@ -8,7 +8,7 @@ use crate::ui::d2d::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -581,20 +581,33 @@ impl DockWindow {
             let taskbar_name = to_wide("Shell_TrayWnd");
             let tray_owner = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null()).ok();
             let ptr = Rc::into_raw(state.clone());
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR::null(),
-                WS_POPUP,
-                8,
-                1000,
-                220,
-                40,
-                tray_owner.unwrap_or_default(),
-                None,
-                hinstance,
-                Some(ptr as *const _),
-            )?;
+            let create_overlay = |owner| {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    8,
+                    1000,
+                    220,
+                    40,
+                    owner,
+                    None,
+                    hinstance,
+                    Some(ptr as *const _),
+                )
+            };
+            let mut overlay = create_overlay(tray_owner.unwrap_or_default());
+            if tray_owner.is_some() && overlay.as_ref().is_err_and(|e| e.code() == E_ACCESSDENIED) {
+                overlay = create_overlay(HWND::default());
+            }
+            let hwnd = match overlay {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    drop(Rc::from_raw(ptr));
+                    return Err(error);
+                }
+            };
             state.borrow_mut().hwnd = hwnd;
 
             Ok(Self { hwnd, state })

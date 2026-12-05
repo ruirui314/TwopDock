@@ -47,6 +47,13 @@ const STYLE_CARD_H_L: f32 = 88.0;
 const STYLE_CARD_H_R: f32 = 192.0;
 const STYLE_CARD_V_L: f32 = 198.0;
 const STYLE_CARD_V_R: f32 = 302.0;
+const WARNING_THRESHOLDS: [u8; 4] = [10, 15, 20, 30];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatteryWarningControl {
+    Toggle,
+    Threshold(u8),
+}
 
 struct SettingsLayout {
     banner_rect: Option<D2D_RECT_F>,
@@ -57,6 +64,8 @@ struct SettingsLayout {
     toggle_accent_y: f32,
     toggle_merge_y: f32,
     toggle_autostart_y: f32,
+    toggle_warning_y: f32,
+    warning_threshold_y: f32,
     total_h: f32,
 }
 
@@ -84,8 +93,36 @@ impl SettingsLayout {
             toggle_accent_y: 156.0 + offset,
             toggle_merge_y: 186.0 + offset,
             toggle_autostart_y: 216.0 + offset,
-            total_h: 256.0 + offset,
+            toggle_warning_y: 246.0 + offset,
+            warning_threshold_y: 302.0 + offset,
+            total_h: 342.0 + offset,
         }
+    }
+
+    fn warning_button_rect(&self, index: usize) -> D2D_RECT_F {
+        let left = 14.0 + index as f32 * 73.0;
+        D2D_RECT_F {
+            left,
+            top: self.warning_threshold_y,
+            right: left + 67.0,
+            bottom: self.warning_threshold_y + 26.0,
+        }
+    }
+
+    fn battery_warning_at(&self, x: f32, y: f32, enabled: bool) -> Option<BatteryWarningControl> {
+        if (14.0..=FLYOUT_W_DIP - 14.0).contains(&x)
+            && (self.toggle_warning_y..=self.toggle_warning_y + 28.0).contains(&y)
+        {
+            return Some(BatteryWarningControl::Toggle);
+        }
+        if !enabled {
+            return None;
+        }
+        WARNING_THRESHOLDS.iter().enumerate().find_map(|(i, &pct)| {
+            let rect = self.warning_button_rect(i);
+            ((rect.left..=rect.right).contains(&x) && (rect.top..=rect.bottom).contains(&y))
+                .then_some(BatteryWarningControl::Threshold(pct))
+        })
     }
 }
 
@@ -192,6 +229,7 @@ struct AllDevicesState {
     hover_back: bool,
     hover_offline_toggle: bool,
     hover_bar_style: Option<BatteryBarStyle>,
+    hover_battery_warning: Option<BatteryWarningControl>,
     tracking_mouse: bool,
     anim_step: u8,
     refreshing: bool,
@@ -321,11 +359,25 @@ fn hide_all_flyout_hwnd(hwnd: HWND, state_rc: &RefCell<AllDevicesState>) {
     st.hover_back = false;
     st.hover_offline_toggle = false;
     st.hover_bar_style = None;
+    st.hover_battery_warning = None;
     st.anchor_tray_corner = None;
 }
 
 pub fn should_expand_offline_by_default(devices: &[DeviceBattery], now_ts: u64) -> bool {
     devices.iter().any(|d| d.is_short_offline(now_ts))
+}
+
+pub fn format_device_percentage_text(dev: &DeviceBattery, now_ts: u64) -> String {
+    match dev.display_percentage(now_ts) {
+        Some(p) => {
+            if dev.online && dev.charging {
+                format!("⚡{p}%")
+            } else {
+                format!("{p}%")
+            }
+        }
+        None => "--%".to_string(),
+    }
 }
 
 impl AllDevicesFlyout {
@@ -364,6 +416,7 @@ impl AllDevicesFlyout {
                 hover_back: false,
                 hover_offline_toggle: false,
                 hover_bar_style: None,
+                hover_battery_warning: None,
                 tracking_mouse: false,
                 anim_step: 0,
                 refreshing: false,
@@ -434,6 +487,7 @@ impl AllDevicesFlyout {
                 st.hover_back = false;
                 st.hover_offline_toggle = false;
                 st.hover_bar_style = None;
+                st.hover_battery_warning = None;
                 st.taskbar_hidden = hidden;
                 st.anchor_tray_corner = tray_corner;
                 st.anchor_dock_rect = dock_rect;
@@ -457,6 +511,7 @@ impl AllDevicesFlyout {
             }
             st.taskbar_hidden = hidden;
             st.hover_bar_style = None;
+            st.hover_battery_warning = None;
             (st.page == FlyoutPage::Settings, st.anchor_dock_rect)
         };
         if need_relayout {
@@ -512,6 +567,7 @@ unsafe extern "system" fn all_wnd_proc(
                 hover_back,
                 hover_off_toggle,
                 hover_bar_style,
+                hover_battery_warning,
                 taskbar_hidden,
                 anim_step,
                 refreshing,
@@ -529,6 +585,7 @@ unsafe extern "system" fn all_wnd_proc(
                     st.hover_back,
                     st.hover_offline_toggle,
                     st.hover_bar_style,
+                    st.hover_battery_warning,
                     st.taskbar_hidden,
                     st.anim_step,
                     st.refreshing,
@@ -946,6 +1003,37 @@ unsafe extern "system" fn all_wnd_proc(
                     draw_toggle(sl.toggle_accent_y, "使用系统主题色", cfg.use_system_accent, true);
                     draw_toggle(sl.toggle_merge_y, "同品类设备合并", cfg.merge_same_category, dock_enabled);
                     draw_toggle(sl.toggle_autostart_y, "开机自动启动", autostart, true);
+                    if hover_battery_warning == Some(BatteryWarningControl::Toggle) {
+                        fill_rounded(rt, 10.0, sl.toggle_warning_y, w_dip - 10.0,
+                            sl.toggle_warning_y + 28.0, 4.0, &hov_b);
+                    }
+                    draw_toggle(sl.toggle_warning_y, "低电量提醒", cfg.low_battery_notify, true);
+                    let threshold = cfg.battery_warning_threshold();
+                    let threshold_label = if WARNING_THRESHOLDS.contains(&threshold) {
+                        "提醒阈值".to_string()
+                    } else {
+                        format!("提醒阈值（{threshold}%）")
+                    };
+                    draw_text(rt, &d2d.text_12, &threshold_label, D2D_RECT_F {
+                        left: 14.0,
+                        top: sl.warning_threshold_y - 23.0,
+                        right: w_dip - 14.0,
+                        bottom: sl.warning_threshold_y - 3.0,
+                    }, if cfg.low_battery_notify { &sub_b } else { &dis_txt_b }, 0);
+                    for (i, &pct) in WARNING_THRESHOLDS.iter().enumerate() {
+                        let rect = sl.warning_button_rect(i);
+                        let (bg, fg) = if !cfg.low_battery_notify {
+                            (&dis_trk_b, &dis_txt_b)
+                        } else if pct == threshold {
+                            (&acc_b, &afg_b)
+                        } else if hover_battery_warning == Some(BatteryWarningControl::Threshold(pct)) {
+                            (&hov_b, &txt_b)
+                        } else {
+                            (&trk_b, &txt_b)
+                        };
+                        fill_rounded(rt, rect.left, rect.top, rect.right, rect.bottom, 4.0, bg);
+                        draw_text(rt, &d2d.text_12, &format!("{pct}%"), rect, fg, 1);
+                    }
                     return;
                 }
 
@@ -1038,7 +1126,8 @@ unsafe extern "system" fn all_wnd_proc(
                     let bar_l = 194.0_f32;
                     let bar_r = 244.0_f32;
                     fill_rounded(rt, bar_l, y + 16.75, bar_r, y + 19.25, 1.25, &trk_b);
-                    if let Some(pct) = dev.percentage {
+                    let display_pct = dev.display_percentage(now_ts);
+                    if let Some(pct) = display_pct {
                         let fw = ((bar_r - bar_l) * (pct as f32 / 100.0)).max(2.5);
                         let col = battery_accent_color(
                             Some(pct),
@@ -1052,16 +1141,7 @@ unsafe extern "system" fn all_wnd_proc(
                         }
                     }
 
-                    let pct_txt = match dev.percentage {
-                        Some(p) => {
-                            if dev.online && dev.charging {
-                                format!("⚡{p}%")
-                            } else {
-                                format!("{p}%")
-                            }
-                        }
-                        None => "--%".to_string(),
-                    };
+                    let pct_txt = format_device_percentage_text(dev, now_ts);
                     draw_text(
                         rt,
                         &d2d.text_12_bold,
@@ -1161,9 +1241,12 @@ unsafe extern "system" fn all_wnd_proc(
                         } else {
                             style_card_at(lx, ly, &sl)
                         };
-                        let c = over_back != st.hover_back || over_style != st.hover_bar_style;
+                        let over_warning = sl.battery_warning_at(lx, ly, st.config.borrow().low_battery_notify);
+                        let c = over_back != st.hover_back || over_style != st.hover_bar_style
+                            || over_warning != st.hover_battery_warning;
                         st.hover_back = over_back;
                         st.hover_bar_style = over_style;
+                        st.hover_battery_warning = over_warning;
                         st.hover_refresh = false;
                         st.hover_settings = false;
                         st.hover_offline_toggle = false;
@@ -1200,6 +1283,7 @@ unsafe extern "system" fn all_wnd_proc(
                         st.hover_offline_toggle = over_off;
                         st.hover_back = false;
                         st.hover_bar_style = None;
+                        st.hover_battery_warning = None;
                         c1 || c2 || c3
                     }
                 }
@@ -1217,12 +1301,14 @@ unsafe extern "system" fn all_wnd_proc(
                     || st.hover_settings
                     || st.hover_back
                     || st.hover_offline_toggle
-                    || st.hover_bar_style.is_some();
+                    || st.hover_bar_style.is_some()
+                    || st.hover_battery_warning.is_some();
                 st.hover_refresh = false;
                 st.hover_settings = false;
                 st.hover_back = false;
                 st.hover_offline_toggle = false;
                 st.hover_bar_style = None;
+                st.hover_battery_warning = None;
                 c
             };
             if changed {
@@ -1282,6 +1368,7 @@ unsafe extern "system" fn all_wnd_proc(
                             st.hover_back = false;
                             st.hover_settings = false;
                             st.hover_bar_style = None;
+                            st.hover_battery_warning = None;
                         }
                         layout_at_hwnd(hwnd, state_rc, anchor_rect);
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1291,8 +1378,24 @@ unsafe extern "system" fn all_wnd_proc(
                     let sl = SettingsLayout::compute(taskbar_hidden);
                     let mut cfg_cb: Option<Rc<dyn Fn()>> = None;
                     let mut need_redraw = false;
+                    let warning_control = sl.battery_warning_at(
+                        lx, ly, state_rc.borrow().config.borrow().low_battery_notify,
+                    );
 
-                    if ((sl.interval_btn_top - 2.0)..=(sl.interval_btn_top + 28.0)).contains(&ly) {
+                    if let Some(control) = warning_control {
+                        let mut st = state_rc.borrow_mut();
+                        {
+                            let mut c = st.config.borrow_mut();
+                            match control {
+                                BatteryWarningControl::Toggle => c.low_battery_notify = !c.low_battery_notify,
+                                BatteryWarningControl::Threshold(pct) => c.low_battery_threshold = pct,
+                            }
+                            c.save();
+                        }
+                        st.hover_battery_warning = Some(control);
+                        cfg_cb = Some(st.on_config_changed.clone());
+                        need_redraw = true;
+                    } else if ((sl.interval_btn_top - 2.0)..=(sl.interval_btn_top + 28.0)).contains(&ly) {
                         let mut bx = 14.0_f32;
                         for &(secs, _) in INTERVAL_OPTIONS {
                             if lx >= bx && lx <= bx + 52.0 {
@@ -1397,6 +1500,7 @@ unsafe extern "system" fn all_wnd_proc(
                             st.hover_refresh = false;
                             st.hover_offline_toggle = false;
                             st.hover_bar_style = None;
+                            st.hover_battery_warning = None;
                         }
                         layout_at_hwnd(hwnd, state_rc, anchor_rect);
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1729,7 +1833,7 @@ mod tests {
     fn settings_layout_shifts_when_taskbar_hidden_and_hit_tests_style_cards() {
         let normal = SettingsLayout::compute(false);
         assert!(normal.banner_rect.is_none());
-        assert_eq!(normal.total_h, 256.0);
+        assert_eq!(normal.total_h, 342.0);
         assert_eq!(
             style_card_at(STYLE_CARD_H_L + 10.0, normal.style_row_top + 10.0, &normal),
             Some(BatteryBarStyle::Horizontal)
@@ -1741,9 +1845,13 @@ mod tests {
 
         let hidden = SettingsLayout::compute(true);
         assert!(hidden.banner_rect.is_some());
-        assert_eq!(hidden.total_h, 292.0);
+        assert_eq!(hidden.total_h, 378.0);
         assert_eq!(hidden.style_row_top - normal.style_row_top, 36.0);
         assert_eq!(hidden.toggle_merge_y - normal.toggle_merge_y, 36.0);
+        let button = hidden.warning_button_rect(2);
+        assert_eq!(hidden.battery_warning_at(button.left + 1.0, button.top + 1.0, true),
+            Some(BatteryWarningControl::Threshold(20)));
+        assert!(hidden.battery_warning_at(button.left + 1.0, button.top + 1.0, false).is_none());
         assert_eq!(
             style_card_at(STYLE_CARD_H_L + 10.0, normal.style_row_top + 10.0, &hidden),
             None
@@ -1752,5 +1860,30 @@ mod tests {
             style_card_at(STYLE_CARD_V_L + 10.0, hidden.style_row_top + 10.0, &hidden),
             Some(BatteryBarStyle::Vertical)
         );
+    }
+
+    #[test]
+    fn format_device_percentage_text_hides_battery_for_long_offline() {
+        let now = 1_700_100_000;
+
+        let mut online_charging = make_dev(true, Some(now));
+        online_charging.charging = true;
+        assert_eq!(format_device_percentage_text(&online_charging, now), "⚡80%");
+
+        let online_plain = make_dev(true, Some(now));
+        assert_eq!(format_device_percentage_text(&online_plain, now), "80%");
+
+        let mut online_unknown = make_dev(true, Some(now));
+        online_unknown.percentage = None;
+        assert_eq!(format_device_percentage_text(&online_unknown, now), "--%");
+
+        let short_offline = make_dev(false, Some(now - SHORT_OFFLINE_SECS));
+        assert_eq!(format_device_percentage_text(&short_offline, now), "80%");
+
+        let long_offline = make_dev(false, Some(now - SHORT_OFFLINE_SECS - 1));
+        assert_eq!(format_device_percentage_text(&long_offline, now), "--%");
+
+        let never_seen = make_dev(false, None);
+        assert_eq!(format_device_percentage_text(&never_seen, now), "--%");
     }
 }
