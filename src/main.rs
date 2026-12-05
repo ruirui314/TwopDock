@@ -2,9 +2,11 @@
 
 mod config;
 mod hid;
+mod notify;
 mod ui;
 
 use config::{devices_display_eq, load_device_cache, save_device_cache, AppConfig, DeviceBattery, DeviceCategory};
+use notify::LowBatteryTracker;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -28,7 +30,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -36,7 +38,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
@@ -53,6 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_APP_DEVICES_UPDATED: u32 = WM_APP + 2;
 const WM_APP_DEVICE_EVENT: u32 = WM_APP + 3;
+const TRAY_ICON_ID: u32 = 1;
 const TIMER_VISIBILITY_ID: usize = 1001;
 const TIMER_DEBOUNCE_REFRESH: usize = 1002;
 const TIMER_FOLLOWUP_REFRESH: usize = 1003;
@@ -61,6 +65,35 @@ fn log_msg(s: &str) {
     let p = std::env::temp_dir().join("battery_dock.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{s}");
+    }
+}
+
+fn copy_tray_text(dest: &mut [u16], text: &str) {
+    let mut pos = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if pos + len >= dest.len() || ch == '\0' {
+            break;
+        }
+        ch.encode_utf16(&mut dest[pos..pos + len]);
+        pos += len;
+    }
+    dest[pos] = 0;
+}
+
+fn show_low_battery_alert(hwnd: HWND, device: &DeviceBattery, pct: u8) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    copy_tray_text(&mut nid.szInfoTitle, "低电量提醒");
+    copy_tray_text(&mut nid.szInfo, &format!("电量仅剩 {pct}%，请及时充电：{}", device.name));
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -298,6 +331,7 @@ struct AppController {
     poller: Arc<SharedPoller>,
     wake_monitor: RefCell<WakeActivityMonitor>,
     initial_poll_done: Cell<bool>,
+    low_battery_tracker: RefCell<LowBatteryTracker>,
 }
 
 fn main() {
@@ -444,6 +478,7 @@ fn main() {
         poller: poller.clone(),
         wake_monitor: RefCell::new(WakeActivityMonitor::new()),
         initial_poll_done: Cell::new(false),
+        low_battery_tracker: RefCell::new(LowBatteryTracker::default()),
     });
     let ctrl_ptr = Rc::into_raw(controller.clone());
     unsafe {
@@ -455,7 +490,7 @@ fn main() {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: msg_hwnd,
-            uID: 1,
+            uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY_CALLBACK,
             hIcon: tray_icon.unwrap_or_default(),
@@ -599,7 +634,7 @@ fn main() {
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: msg_hwnd,
-            uID: 1,
+            uID: TRAY_ICON_ID,
             ..Default::default()
         };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -630,6 +665,10 @@ unsafe extern "system" fn host_wnd_proc(
             log_msg("WM_APP_DEVICES_UPDATED start");
             let devs = ctrl.poller.latest_devices.lock().unwrap().clone();
             let cfg = ctrl.config.borrow().clone();
+            let alerts = ctrl.low_battery_tracker.borrow_mut().update(&devs, &cfg);
+            for (device, pct) in alerts {
+                show_low_battery_alert(hwnd, device, pct);
+            }
             ctrl.wake_monitor
                 .borrow_mut()
                 .update_devices(&devs, query_input_snapshot());
@@ -695,6 +734,18 @@ unsafe extern "system" fn host_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_notification_text_reserves_nul_and_preserves_utf16_pairs() {
+        let mut text = [0u16; 4];
+        copy_tray_text(&mut text, "电🎮池");
+        assert_eq!(text[3], 0);
+        assert_eq!(String::from_utf16(&text[..3]).unwrap(), "电🎮");
+
+        let mut short = [0u16; 3];
+        copy_tray_text(&mut short, "电🎮");
+        assert_eq!(short, ['电' as u16, 0, 0]);
+    }
 
     fn mock_dev(category: DeviceCategory, online: bool) -> DeviceBattery {
         DeviceBattery {

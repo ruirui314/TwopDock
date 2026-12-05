@@ -51,6 +51,18 @@ impl DeviceBattery {
         self.online || self.is_short_offline(now_ts)
     }
 
+    pub fn is_long_offline(&self, now_ts: u64) -> bool {
+        !self.online && !self.is_short_offline(now_ts)
+    }
+
+    pub fn display_percentage(&self, now_ts: u64) -> Option<u8> {
+        if self.online || self.is_short_offline(now_ts) {
+            self.percentage
+        } else {
+            None
+        }
+    }
+
     pub fn display_eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.name == other.name
@@ -68,6 +80,10 @@ pub fn devices_display_eq(a: &[DeviceBattery], b: &[DeviceBattery]) -> bool {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_low_battery_threshold() -> u8 {
+    20
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -93,6 +109,10 @@ pub struct AppConfig {
     /// 电量条样式：横向（默认）/ 竖向
     #[serde(default)]
     pub battery_bar_style: BatteryBarStyle,
+    #[serde(default = "default_true")]
+    pub low_battery_notify: bool,
+    #[serde(default = "default_low_battery_threshold")]
+    pub low_battery_threshold: u8,
 }
 
 impl Default for AppConfig {
@@ -103,6 +123,8 @@ impl Default for AppConfig {
             use_system_accent: true,
             hide_sleeping: false,
             battery_bar_style: BatteryBarStyle::Horizontal,
+            low_battery_notify: true,
+            low_battery_threshold: default_low_battery_threshold(),
         }
     }
 }
@@ -121,6 +143,16 @@ fn device_cache_path() -> PathBuf {
     base.join("BatteryDock").join("device_cache.json")
 }
 
+pub(crate) fn normalize_cached_devices(devs: &mut [DeviceBattery], now_ts: u64) {
+    for d in devs {
+        d.online = false;
+        d.charging = false;
+        if d.is_long_offline(now_ts) {
+            d.percentage = None;
+        }
+    }
+}
+
 pub fn load_device_cache() -> Vec<DeviceBattery> {
     let path = device_cache_path();
     let Ok(data) = fs::read_to_string(&path) else {
@@ -129,10 +161,7 @@ pub fn load_device_cache() -> Vec<DeviceBattery> {
     let Ok(mut devs) = serde_json::from_str::<Vec<DeviceBattery>>(&data) else {
         return Vec::new();
     };
-    for d in &mut devs {
-        d.online = false;
-        d.charging = false;
-    }
+    normalize_cached_devices(&mut devs, unix_now_secs());
     devs
 }
 
@@ -147,6 +176,10 @@ pub fn save_device_cache(devices: &[DeviceBattery]) {
 }
 
 impl AppConfig {
+    pub fn battery_warning_threshold(&self) -> u8 {
+        self.low_battery_threshold.clamp(5, 50)
+    }
+
     pub fn load() -> Self {
         let path = config_path();
         if let Ok(data) = fs::read_to_string(&path) {
@@ -227,6 +260,26 @@ pub fn set_autostart_enabled(enable: bool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn low_battery_settings_default_for_legacy_config_and_roundtrip() {
+        let mut cfg: AppConfig = serde_json::from_str(
+            r#"{"poll_interval_secs":60,"merge_same_category":true}"#,
+        )
+        .unwrap();
+        assert!(cfg.low_battery_notify);
+        assert_eq!(cfg.battery_warning_threshold(), 20);
+
+        cfg.low_battery_notify = false;
+        cfg.low_battery_threshold = 30;
+        let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!saved.low_battery_notify);
+        assert_eq!(saved.battery_warning_threshold(), 30);
+        cfg.low_battery_threshold = 100;
+        assert_eq!(cfg.battery_warning_threshold(), 50);
+        cfg.low_battery_threshold = 0;
+        assert_eq!(cfg.battery_warning_threshold(), 5);
+    }
+
     fn make_dev(online: bool, last_seen_online_ts: Option<u64>) -> DeviceBattery {
         DeviceBattery {
             id: "test_1".to_string(),
@@ -245,19 +298,52 @@ mod tests {
         let now = 1_700_100_000;
         let online_dev = make_dev(true, Some(now));
         assert!(!online_dev.is_short_offline(now));
+        assert!(!online_dev.is_long_offline(now));
         assert!(online_dev.should_show_in_dock(now));
+        assert_eq!(online_dev.display_percentage(now), Some(85));
 
         let exact_24h = make_dev(false, Some(now - SHORT_OFFLINE_SECS));
         assert!(exact_24h.is_short_offline(now));
+        assert!(!exact_24h.is_long_offline(now));
         assert!(exact_24h.should_show_in_dock(now));
+        assert_eq!(exact_24h.display_percentage(now), Some(85));
 
         let just_over_24h = make_dev(false, Some(now - SHORT_OFFLINE_SECS - 1));
         assert!(!just_over_24h.is_short_offline(now));
+        assert!(just_over_24h.is_long_offline(now));
         assert!(!just_over_24h.should_show_in_dock(now));
+        assert_eq!(just_over_24h.display_percentage(now), None);
 
         let never_seen = make_dev(false, None);
         assert!(!never_seen.is_short_offline(now));
+        assert!(never_seen.is_long_offline(now));
         assert!(!never_seen.should_show_in_dock(now));
+        assert_eq!(never_seen.display_percentage(now), None);
+    }
+
+    #[test]
+    fn normalize_cached_devices_clears_percentage_only_for_long_offline() {
+        let now = 1_700_100_000;
+        let mut short_cached = make_dev(true, Some(now - 600));
+        short_cached.charging = true;
+        let mut long_cached = make_dev(true, Some(now - SHORT_OFFLINE_SECS - 1));
+        long_cached.charging = true;
+        let never_seen_cached = make_dev(false, None);
+
+        let mut devs = vec![short_cached, long_cached, never_seen_cached];
+        normalize_cached_devices(&mut devs, now);
+
+        assert!(!devs[0].online);
+        assert!(!devs[0].charging);
+        assert_eq!(devs[0].percentage, Some(85));
+
+        assert!(!devs[1].online);
+        assert!(!devs[1].charging);
+        assert_eq!(devs[1].percentage, None);
+
+        assert!(!devs[2].online);
+        assert!(!devs[2].charging);
+        assert_eq!(devs[2].percentage, None);
     }
 
     #[test]
