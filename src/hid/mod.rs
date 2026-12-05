@@ -1,25 +1,27 @@
+pub mod compx;
 pub mod gamepad;
+pub mod hid_standard;
 pub mod hyperx;
 pub mod logitech;
 pub mod pnp_battery;
 pub mod razer;
 
 use crate::config::{DeviceBattery, DeviceCategory};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use windows::core::PCWSTR;
+use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
     SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
+    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetInputReport,
     HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetCaps,
     HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -39,7 +41,28 @@ pub struct HidDeviceInfo {
     pub output_len: u16,
     pub feature_len: u16,
     pub product: String,
+    pub container_id: Option<[u8; 16]>,
 }
+
+impl HidDeviceInfo {
+    fn vid_pid(&self) -> (u16, u16) {
+        (self.vid, self.pid)
+    }
+
+    fn is_bluetooth(&self) -> bool {
+        let path = self.path.to_ascii_lowercase();
+        path.contains("bth") || path.contains("{00001124-") || path.contains("{00001812-")
+    }
+
+    fn physical_id(&self) -> String {
+        self.container_id.map_or_else(
+            || self.path.to_ascii_lowercase(),
+            |id| id.iter().map(|b| format!("{b:02x}")).collect(),
+        )
+    }
+}
+
+pub type ClaimedHids = HashSet<(u16, u16)>;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -86,13 +109,17 @@ pub fn enumerate_hid_devices() -> Vec<HidDeviceInfo> {
             let cb_size = 6u32;
             std::ptr::write_unaligned(buf.as_mut_ptr() as *mut u32, cb_size);
 
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiGetDeviceInterfaceDetailW(
                 dev_info,
                 &if_data,
                 Some(buf.as_mut_ptr() as *mut _),
                 req_size,
                 None,
-                None,
+                Some(&mut dev_data),
             )
             .is_ok()
             {
@@ -106,7 +133,8 @@ pub fn enumerate_hid_devices() -> Vec<HidDeviceInfo> {
                     .unwrap_or(wide_slice.len());
                 let path = String::from_utf16_lossy(&wide_slice[..len]);
 
-                if let Some(info) = inspect_hid_path(&path) {
+                if let Some(mut info) = inspect_hid_path(&path) {
+                    info.container_id = pnp_battery::read_container_id(dev_info, &dev_data);
                     result.push(info);
                 }
             }
@@ -167,6 +195,7 @@ fn inspect_hid_path(path: &str) -> Option<HidDeviceInfo> {
                         output_len: caps.OutputReportByteLength,
                         feature_len: caps.FeatureReportByteLength,
                         product,
+                        container_id: None,
                     });
                 }
                 let _ = HidD_FreePreparsedData(ppd);
@@ -178,13 +207,17 @@ fn inspect_hid_path(path: &str) -> Option<HidDeviceInfo> {
 }
 
 pub fn open_hid(path: &str, read_write: bool, overlapped: bool) -> Option<HANDLE> {
+    let access = if read_write { FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 } else { 0 };
+    open_hid_with_access(path, access, overlapped)
+}
+
+pub fn open_hid_read(path: &str, overlapped: bool) -> Option<HANDLE> {
+    open_hid_with_access(path, FILE_GENERIC_READ.0, overlapped)
+}
+
+fn open_hid_with_access(path: &str, access: u32, overlapped: bool) -> Option<HANDLE> {
     unsafe {
         let wide = to_wide(path);
-        let access = if read_write {
-            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0
-        } else {
-            0
-        };
         let flags = if overlapped {
             FILE_FLAG_OVERLAPPED
         } else {
@@ -216,6 +249,10 @@ pub fn get_feature(handle: HANDLE, buf: &mut [u8]) -> bool {
     unsafe { HidD_GetFeature(handle, buf.as_mut_ptr() as *mut c_void, buf.len() as u32).as_bool() }
 }
 
+pub fn get_input_report(handle: HANDLE, buf: &mut [u8]) -> bool {
+    unsafe { HidD_GetInputReport(handle, buf.as_mut_ptr().cast(), buf.len() as u32).as_bool() }
+}
+
 pub fn write_overlapped(handle: HANDLE, out_pkt: &[u8], timeout_ms: u32) -> bool {
     unsafe {
         let Ok(w_event) = CreateEventW(None, true, false, None) else {
@@ -226,15 +263,16 @@ pub fn write_overlapped(handle: HANDLE, out_pkt: &[u8], timeout_ms: u32) -> bool
             ..Default::default()
         };
         let mut written = 0u32;
-        let ok_w = WriteFile(handle, Some(out_pkt), Some(&mut written), Some(&mut ov_w));
-        if ok_w.is_err() {
-            if GetLastError() == ERROR_IO_PENDING {
+        if let Err(error) = WriteFile(handle, Some(out_pkt), Some(&mut written), Some(&mut ov_w)) {
+            if error.code() == HRESULT::from_win32(ERROR_IO_PENDING.0) {
                 if WaitForSingleObject(w_event, timeout_ms) == WAIT_OBJECT_0 {
                     let ok = GetOverlappedResult(handle, &ov_w, &mut written, false).is_ok();
                     let _ = CloseHandle(w_event);
-                    return ok;
+                    return ok && written as usize == out_pkt.len();
                 } else {
                     let _ = CancelIoEx(handle, Some(&ov_w));
+                    // Cancellation is asynchronous. Keep the report and OVERLAPPED alive until completion.
+                    let _ = GetOverlappedResult(handle, &ov_w, &mut written, true);
                     let _ = CloseHandle(w_event);
                     return false;
                 }
@@ -244,7 +282,7 @@ pub fn write_overlapped(handle: HANDLE, out_pkt: &[u8], timeout_ms: u32) -> bool
             }
         }
         let _ = CloseHandle(w_event);
-        true
+        written as usize == out_pkt.len()
     }
 }
 
@@ -256,9 +294,8 @@ pub fn read_overlapped(handle: HANDLE, in_buf: &mut [u8], timeout_ms: u32) -> Op
             ..Default::default()
         };
         let mut read_bytes = 0u32;
-        let ok_r = ReadFile(handle, Some(in_buf), Some(&mut read_bytes), Some(&mut ov_r));
-        if ok_r.is_err() {
-            if GetLastError() == ERROR_IO_PENDING {
+        if let Err(error) = ReadFile(handle, Some(in_buf), Some(&mut read_bytes), Some(&mut ov_r)) {
+            if error.code() == HRESULT::from_win32(ERROR_IO_PENDING.0) {
                 if WaitForSingleObject(r_event, timeout_ms) == WAIT_OBJECT_0 {
                     if GetOverlappedResult(handle, &ov_r, &mut read_bytes, false).is_ok() {
                         let _ = CloseHandle(r_event);
@@ -266,6 +303,7 @@ pub fn read_overlapped(handle: HANDLE, in_buf: &mut [u8], timeout_ms: u32) -> Op
                     }
                 } else {
                     let _ = CancelIoEx(handle, Some(&ov_r));
+                    let _ = GetOverlappedResult(handle, &ov_r, &mut read_bytes, true);
                 }
             }
             let _ = CloseHandle(r_event);
@@ -296,68 +334,55 @@ fn device_priority(dev: &DeviceBattery) -> (u8, u8, u8) {
     )
 }
 
+fn device_key(dev: &DeviceBattery) -> (DeviceCategory, String) {
+    let identity = if dev.id.starts_with("logi_rx_") || dev.id.starts_with("hid_")
+        || dev.id.starts_with("sony_")
+    {
+        dev.id.clone()
+    } else {
+        dev.name.trim().to_lowercase()
+    };
+    (dev.category, identity)
+}
+
+fn reconcile_logitech_devices(raw: &mut [DeviceBattery], prev: &[DeviceBattery]) {
+    let receiver_devices: Vec<_> = raw.iter().filter(|d| d.id.starts_with("logi_rx_")).cloned().collect();
+    for dev in raw.iter_mut().filter(|d| d.id.starts_with("logi_") && !d.id.starts_with("logi_rx_")) {
+        if dev.online && dev.connection == "USB 有线" {
+            let mut candidates = receiver_devices.iter().filter(|paired| {
+                paired.category == dev.category && paired.name.eq_ignore_ascii_case(&dev.name)
+            });
+            if let (Some(paired), None) = (candidates.next(), candidates.next()) {
+                dev.id.clone_from(&paired.id);
+            }
+        }
+
+        // Migrate the old name-based cache for the original C547 fallback only.
+        if dev.id.ends_with("_standby") || dev.id == "logi_logitech g mouse" {
+            let mut legacy = prev.iter().filter(|old| {
+                old.id.starts_with("logi_") && !old.id.starts_with("logi_rx_")
+                    && !old.id.ends_with("_standby") && old.category == dev.category
+            });
+            if let (Some(old), None) = (legacy.next(), legacy.next()) {
+                dev.id.clone_from(&old.id);
+                dev.name.clone_from(&old.name);
+            }
+        }
+    }
+}
+
 pub(crate) fn merge_and_dedupe_devices(
     mut raw: Vec<DeviceBattery>,
     prev: &[DeviceBattery],
     now_ts: u64,
 ) -> Vec<DeviceBattery> {
-    let old_logi_mouse = prev.iter().find(|old| {
-        old.id.starts_with("logi_")
-            && !old.id.ends_with("_standby")
-            && old.id != "logi_logitech g mouse"
-            && old.category == DeviceCategory::Mouse
-    });
-
-    if let Some(old_logi) = old_logi_mouse {
-        for dev in &mut raw {
-            if dev.online
-                && dev.category == DeviceCategory::Mouse
-                && dev.id == "logi_logitech g mouse"
-            {
-                dev.id = old_logi.id.clone();
-                dev.name = old_logi.name.clone();
-            }
-        }
-    }
-
-    let has_online_logi_mouse = raw.iter().any(|d| {
-        d.online
-            && d.category == DeviceCategory::Mouse
-            && d.id.starts_with("logi_")
-            && !d.id.ends_with("_standby")
-    });
-
-    if !has_online_logi_mouse {
-        if let Some(old_logi) = old_logi_mouse.or_else(|| {
-            prev.iter().find(|old| {
-                old.id.starts_with("logi_")
-                    && !old.id.ends_with("_standby")
-                    && old.category == DeviceCategory::Mouse
-            })
-        }) {
-            for dev in &mut raw {
-                if dev.id.starts_with("logi_")
-                    && dev.id.ends_with("_standby")
-                    && dev.category == DeviceCategory::Mouse
-                {
-                    dev.id = old_logi.id.clone();
-                    dev.name = old_logi.name.clone();
-                    dev.percentage = old_logi.percentage;
-                    dev.online = false;
-                    dev.charging = false;
-                    dev.connection = "2.4G 无线".to_string();
-                    dev.last_seen_online_ts = old_logi.last_seen_online_ts;
-                }
-            }
-        }
-    }
+    reconcile_logitech_devices(&mut raw, prev);
 
     let mut devices: Vec<DeviceBattery> = Vec::new();
     let mut key_to_idx: HashMap<(DeviceCategory, String), usize> = HashMap::new();
 
     for dev in raw {
-        let norm_name = dev.name.trim().to_lowercase();
-        let key = (dev.category, norm_name);
+        let key = device_key(&dev);
         if let Some(&idx) = key_to_idx.get(&key) {
             let existing = &mut devices[idx];
             let max_seen = existing.last_seen_online_ts.max(dev.last_seen_online_ts);
@@ -383,20 +408,17 @@ pub(crate) fn merge_and_dedupe_devices(
 
     let prev_by_id: HashMap<&str, &DeviceBattery> =
         prev.iter().map(|d| (d.id.as_str(), d)).collect();
-    let prev_by_key: HashMap<(DeviceCategory, String), &DeviceBattery> = prev
-        .iter()
-        .map(|d| ((d.category, d.name.trim().to_lowercase()), d))
-        .collect();
+    let prev_by_key: HashMap<(DeviceCategory, String), &DeviceBattery> =
+        prev.iter().map(|d| (device_key(d), d)).collect();
 
     for dev in &mut devices {
         if dev.online {
             dev.last_seen_online_ts = Some(now_ts);
         } else {
             dev.charging = false;
-            let norm_name = dev.name.trim().to_lowercase();
             let old = prev_by_id
                 .get(dev.id.as_str())
-                .or_else(|| prev_by_key.get(&(dev.category, norm_name)));
+                .or_else(|| prev_by_key.get(&device_key(dev)));
             if let Some(old) = old {
                 if dev.percentage.is_none() {
                     dev.percentage = old.percentage;
@@ -404,6 +426,9 @@ pub(crate) fn merge_and_dedupe_devices(
                 if dev.last_seen_online_ts.is_none() {
                     dev.last_seen_online_ts = old.last_seen_online_ts;
                 }
+            }
+            if dev.is_long_offline(now_ts) {
+                dev.percentage = None;
             }
         }
     }
@@ -414,12 +439,16 @@ pub(crate) fn merge_and_dedupe_devices(
 pub fn collect_all_batteries(prev: &[DeviceBattery]) -> Vec<DeviceBattery> {
     let hids = enumerate_hid_devices();
     let mut raw = Vec::new();
+    let mut claimed = ClaimedHids::new();
 
-    raw.extend(razer::probe_razer(&hids));
-    raw.extend(logitech::probe_logitech(&hids));
-    raw.extend(hyperx::probe_hyperx(&hids));
-    raw.extend(gamepad::probe_gamepads(&hids));
-    raw.extend(pnp_battery::probe_pnp_batteries());
+    raw.extend(razer::probe_razer(&hids, &mut claimed));
+    raw.extend(logitech::probe_logitech(&hids, prev, &mut claimed));
+    raw.extend(hyperx::probe_hyperx(&hids, &mut claimed));
+    let mut pnp = pnp_battery::probe_pnp_batteries();
+    raw.extend(gamepad::probe_gamepads(&hids, &mut claimed, &mut pnp));
+    raw.extend(compx::probe_compx(&hids, &mut claimed));
+    raw.extend(hid_standard::probe_hid_standard(&hids, &claimed, &mut pnp));
+    raw.extend(pnp.into_iter().map(|entry| entry.battery));
 
     merge_and_dedupe_devices(raw, prev, crate::config::unix_now_secs())
 }
@@ -514,6 +543,31 @@ mod tests {
     }
 
     #[test]
+    fn logitech_keeps_same_named_devices_in_separate_receiver_slots() {
+        let first = dev("logi_rx_C548_box_1", "MX Keys", DeviceCategory::Keyboard,
+            Some(12), false, true, "2.4G 无线");
+        let mut second = first.clone();
+        second.id = "logi_rx_C548_box_2".into();
+        second.percentage = Some(95);
+        let devices = merge_and_dedupe_devices(vec![first, second], &[], 1_000);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].percentage, Some(12));
+        assert_eq!(devices[1].percentage, Some(95));
+    }
+
+    #[test]
+    fn logitech_single_matching_slot_keeps_identity_when_wired() {
+        let wireless = dev("logi_rx_C548_box_1", "PRO X TKL", DeviceCategory::Keyboard,
+            Some(17), false, true, "2.4G 无线");
+        let wired = dev("logi_pro x tkl", "PRO X TKL", DeviceCategory::Keyboard,
+            Some(20), true, true, "USB 有线");
+        let devices = merge_and_dedupe_devices(vec![wireless, wired], &[], 1_000);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "logi_rx_C548_box_1");
+        assert_eq!(devices[0].percentage, Some(20));
+    }
+
+    #[test]
     fn offline_device_clears_charging_and_restores_last_percentage() {
         let mut prev_hs = dev(
             "bt_vivo TWS Air3 Pro",
@@ -557,5 +611,93 @@ mod tests {
         let res = merge_and_dedupe_devices(raw, &[], 1_000);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].last_seen_online_ts, None);
+        assert_eq!(res[0].percentage, None);
+    }
+
+    #[test]
+    fn short_offline_preserves_percentage_and_long_offline_clears_it() {
+        let now = 1_700_100_000;
+        let mut prev_short = dev(
+            "razer_00C1",
+            "Razer Viper V3 Pro",
+            DeviceCategory::Mouse,
+            Some(66),
+            false,
+            false,
+            "2.4G 无线",
+        );
+        prev_short.last_seen_online_ts = Some(now - crate::config::SHORT_OFFLINE_SECS);
+
+        let mut prev_long = dev(
+            "bt_old",
+            "Old Headset",
+            DeviceCategory::Headset,
+            Some(75),
+            false,
+            false,
+            "蓝牙",
+        );
+        prev_long.last_seen_online_ts = Some(now - crate::config::SHORT_OFFLINE_SECS - 1);
+
+        let raw = vec![
+            dev(
+                "razer_00C1",
+                "Razer Viper V3 Pro",
+                DeviceCategory::Mouse,
+                None,
+                false,
+                false,
+                "2.4G 无线",
+            ),
+            dev(
+                "bt_old",
+                "Old Headset",
+                DeviceCategory::Headset,
+                Some(75),
+                false,
+                false,
+                "蓝牙",
+            ),
+        ];
+
+        let res = merge_and_dedupe_devices(raw, &[prev_short, prev_long], now);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].percentage, Some(66));
+        assert_eq!(res[1].percentage, None);
+        assert_eq!(
+            res[1].last_seen_online_ts,
+            Some(now - crate::config::SHORT_OFFLINE_SECS - 1)
+        );
+    }
+
+    #[test]
+    fn logitech_standby_clears_percentage_when_previous_mouse_is_long_offline() {
+        let now = 1_700_100_000;
+        let mut prev_mouse = dev(
+            "logi_pro x wireless",
+            "PRO X Wireless",
+            DeviceCategory::Mouse,
+            Some(88),
+            false,
+            false,
+            "2.4G 无线",
+        );
+        prev_mouse.last_seen_online_ts = Some(now - crate::config::SHORT_OFFLINE_SECS - 1);
+
+        let raw = vec![dev(
+            "logi_C547_standby",
+            "Logitech G Mouse",
+            DeviceCategory::Mouse,
+            None,
+            false,
+            false,
+            "2.4G 无线",
+        )];
+
+        let res = merge_and_dedupe_devices(raw, &[prev_mouse], now);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "logi_pro x wireless");
+        assert_eq!(res[0].name, "PRO X Wireless");
+        assert_eq!(res[0].percentage, None);
     }
 }

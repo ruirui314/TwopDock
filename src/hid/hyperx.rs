@@ -1,12 +1,12 @@
 use crate::config::{DeviceBattery, DeviceCategory};
-use crate::hid::{open_hid, write_and_read_overlapped, HidDeviceInfo};
+use crate::hid::{open_hid, write_and_read_overlapped, ClaimedHids, HidDeviceInfo};
 use std::collections::HashSet;
 use windows::Win32::Foundation::CloseHandle;
 
 const HP_HYPERX_VID: u16 = 0x03F0;
 const CLOUD_III_PIDS: &[u16] = &[0x05B7, 0x06BE, 0x0FCC];
 
-pub fn probe_hyperx(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
+pub fn probe_hyperx(hids: &[HidDeviceInfo], claimed: &mut ClaimedHids) -> Vec<DeviceBattery> {
     let mut out = Vec::new();
     let mut seen_pids = HashSet::new();
 
@@ -20,6 +20,7 @@ pub fn probe_hyperx(hids: &[HidDeviceInfo]) -> Vec<DeviceBattery> {
         if !seen_pids.insert(dev.pid) {
             continue;
         }
+        claimed.insert(dev.vid_pid());
 
         let Some(handle) = open_hid(&dev.path, true, true) else {
             continue;

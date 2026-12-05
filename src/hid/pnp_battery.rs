@@ -89,7 +89,7 @@ unsafe fn read_bool_prop(
     }
 }
 
-unsafe fn read_container_id(dev_info: HDEVINFO, dev_data: &SP_DEVINFO_DATA) -> Option<[u8; 16]> {
+pub(super) unsafe fn read_container_id(dev_info: HDEVINFO, dev_data: &SP_DEVINFO_DATA) -> Option<[u8; 16]> {
     let mut prop_type = DEVPROPTYPE::default();
     let mut buf = [0u8; 16];
     let mut req = 0u32;
@@ -213,7 +213,7 @@ struct RawPnpBattery {
     bt_addr: Option<String>,
 }
 
-fn infer_category(name: &str) -> DeviceCategory {
+pub(super) fn infer_category(name: &str) -> DeviceCategory {
     let lower = name.to_lowercase();
     if lower.contains("mouse") || lower.contains("鼠标") || lower.contains("viper") {
         DeviceCategory::Mouse
@@ -222,6 +222,9 @@ fn infer_category(name: &str) -> DeviceCategory {
     } else if lower.contains("controller")
         || lower.contains("gamepad")
         || lower.contains("xbox")
+        || lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("游戏控制器")
         || lower.contains("手柄")
     {
         DeviceCategory::Gamepad
@@ -230,7 +233,29 @@ fn infer_category(name: &str) -> DeviceCategory {
     }
 }
 
-pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
+pub struct PnpBattery {
+    pub battery: DeviceBattery,
+    pub container_id: Option<[u8; 16]>,
+}
+
+pub(super) fn merge_hid_reading(pnp: &mut [PnpBattery], hid: &super::HidDeviceInfo, battery: &DeviceBattery) -> bool {
+    let mut matched = false;
+    for entry in pnp {
+        let same_container = hid.container_id.is_some() && hid.container_id == entry.container_id;
+        let same_bt_name = (hid.is_bluetooth() || battery.connection == "蓝牙")
+            && entry.battery.name.eq_ignore_ascii_case(&battery.name);
+        if same_container || (same_bt_name && (hid.container_id.is_none() || entry.container_id.is_none())) {
+            entry.battery.category = battery.category;
+            entry.battery.percentage = battery.percentage;
+            entry.battery.online = true;
+            entry.battery.charging = battery.charging;
+            matched = true;
+        }
+    }
+    matched
+}
+
+pub fn probe_pnp_batteries() -> Vec<PnpBattery> {
     let mut bt_conn = BtConnectionIndex::default();
     let mut raw_batteries = Vec::new();
 
@@ -328,7 +353,7 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
                 .trim()
                 .to_string();
             let cat = infer_category(&clean_name);
-            out.push(DeviceBattery {
+            let battery = DeviceBattery {
                 id: format!("bt_{clean_name}"),
                 name: clean_name,
                 category: cat,
@@ -337,7 +362,8 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
                 online,
                 connection: "蓝牙".to_string(),
                 last_seen_online_ts: None,
-            });
+            };
+            out.push(PnpBattery { battery, container_id: entry.container_id });
         }
     }
     out
@@ -346,6 +372,44 @@ pub fn probe_pnp_batteries() -> Vec<DeviceBattery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hid_reading_matches_bluetooth_container_and_keeps_pnp_identity() {
+        let mut pnp = [PnpBattery {
+            container_id: Some([1; 16]),
+            battery: DeviceBattery {
+                id: "bt_wireless controller".into(),
+                name: "Wireless Controller".into(),
+                category: DeviceCategory::Gamepad,
+                percentage: Some(50),
+                charging: false,
+                online: true,
+                connection: "蓝牙".into(),
+                last_seen_online_ts: None,
+            },
+        }];
+        let hid = super::super::HidDeviceInfo {
+            path: "HID".into(),
+            vid: 0x054C,
+            pid: 0x0CE6,
+            usage_page: 1,
+            usage: 5,
+            input_len: 78,
+            output_len: 78,
+            feature_len: 41,
+            product: "DualSense".into(),
+            container_id: Some([1; 16]),
+        };
+        let mut reading = pnp[0].battery.clone();
+        reading.id = "sony_0ce6".into();
+        reading.name = "DualSense".into();
+        reading.percentage = Some(65);
+        reading.charging = true;
+        assert!(merge_hid_reading(&mut pnp, &hid, &reading));
+        assert_eq!(pnp[0].battery.id, "bt_wireless controller");
+        assert_eq!(pnp[0].battery.percentage, Some(65));
+        assert!(pnp[0].battery.charging);
+    }
 
     #[test]
     fn hfp_service_false_but_same_container_bt_dev_connected_is_online() {
@@ -428,7 +492,7 @@ mod tests {
         for d in &devs {
             eprintln!(
                 "PnP device: name={} pct={:?} online={}",
-                d.name, d.percentage, d.online
+                d.battery.name, d.battery.percentage, d.battery.online
             );
         }
     }
