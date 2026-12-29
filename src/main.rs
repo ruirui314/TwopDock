@@ -583,12 +583,7 @@ fn main() {
         PostQuitMessage(0);
     });
 
-    let on_test_notification: Rc<dyn Fn()> = Rc::new(move || {
-        send_tray_notification(msg_hwnd, "TwopDock 通知测试", "Windows 通知通道正常。");
-    });
-    let tray_menu = Rc::new(
-        TrayMenuFlyout::new(d2d.clone(), on_open_main, on_test_notification, on_quit).unwrap(),
-    );
+    let tray_menu = Rc::new(TrayMenuFlyout::new(d2d.clone(), on_open_main, on_quit).unwrap());
     log_msg("tray_menu ok");
 
     let tray_icon = load_tray_icon();

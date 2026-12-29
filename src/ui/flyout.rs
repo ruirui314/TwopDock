@@ -1797,7 +1797,7 @@ const INTERVAL_OPTIONS: &[(u64, &str)] = &[
 ];
 
 const TRAY_MENU_W_DIP: f32 = 124.0;
-const TRAY_MENU_LABELS: [&str; 3] = ["设备列表", "测试通知", "退出应用"];
+const TRAY_MENU_LABELS: [&str; 2] = ["设备列表", "退出应用"];
 const TRAY_MENU_PADDING_DIP: f32 = 6.0;
 const TRAY_MENU_ROW_DIP: f32 = 32.0;
 const TRAY_MENU_H_DIP: f32 =
@@ -1816,7 +1816,6 @@ struct TrayMenuState {
     hover_idx: Option<usize>,
     tracking_mouse: bool,
     on_open_main: Rc<dyn Fn()>,
-    on_test_notification: Rc<dyn Fn()>,
     on_quit: Rc<dyn Fn()>,
 }
 
@@ -1829,7 +1828,6 @@ impl TrayMenuFlyout {
     pub fn new(
         d2d: Rc<D2dResources>,
         on_open_main: Rc<dyn Fn()>,
-        on_test_notification: Rc<dyn Fn()>,
         on_quit: Rc<dyn Fn()>,
     ) -> windows::core::Result<Self> {
         unsafe {
@@ -1852,7 +1850,6 @@ impl TrayMenuFlyout {
                 hover_idx: None,
                 tracking_mouse: false,
                 on_open_main,
-                on_test_notification,
                 on_quit,
             }));
             let ptr = Rc::into_raw(state.clone());
@@ -2044,8 +2041,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let action = match tray_menu_row(ly) {
                 Some(0) => Some(state_rc.borrow().on_open_main.clone()),
-                Some(1) => Some(state_rc.borrow().on_test_notification.clone()),
-                Some(2) => Some(state_rc.borrow().on_quit.clone()),
+                Some(1) => Some(state_rc.borrow().on_quit.clone()),
                 _ => None,
             };
             if let Some(cb) = action {
@@ -2258,5 +2254,17 @@ mod tests {
             clamp_flyout_origin(8, -340, 316, 280, top_mon),
             (8, -340)
         );
+    }
+
+    #[test]
+    fn tray_menu_has_only_device_list_and_quit_rows() {
+        assert_eq!(TRAY_MENU_LABELS, ["设备列表", "退出应用"]);
+        assert_eq!(TRAY_MENU_H_DIP, 76.0);
+        assert_eq!(tray_menu_row(5.9), None);
+        assert_eq!(tray_menu_row(6.0), Some(0));
+        assert_eq!(tray_menu_row(37.9), Some(0));
+        assert_eq!(tray_menu_row(38.0), Some(1));
+        assert_eq!(tray_menu_row(69.9), Some(1));
+        assert_eq!(tray_menu_row(70.0), None);
     }
 }
