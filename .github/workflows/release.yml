@@ -40,7 +40,9 @@ jobs:
             }
           }
           Write-Host "Release tag: $nextTag"
+          $ver = $nextTag.TrimStart('v')
           "tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -51,14 +53,41 @@ jobs:
       - name: Build Release
         run: cargo build --release
 
+      - name: Build Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $isccCandidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $iscc = $isccCandidates | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installing Inno Setup"
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.ver }}" installer\TwopDock.iss
+          if (-not (Test-Path "dist\TwopDock-Setup-x64.exe")) {
+            throw "Expected dist\TwopDock-Setup-x64.exe was not generated"
+          }
+
       - name: Package zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist
-          Copy-Item target/release/TwopDock.exe dist/
-          Copy-Item README.md dist/
-          Copy-Item LICENSE dist/
-          Compress-Archive -Path dist/* -DestinationPath TwopDock-windows-x64.zip
+          New-Item -ItemType Directory -Force -Path portable
+          Copy-Item target/release/TwopDock.exe portable/
+          Copy-Item README.md portable/
+          Copy-Item LICENSE portable/
+          Compress-Archive -Path portable/* -DestinationPath TwopDock-windows-x64.zip -Force
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -66,5 +95,6 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           files: |
+            dist/TwopDock-Setup-x64.exe
             target/release/TwopDock.exe
             TwopDock-windows-x64.zip

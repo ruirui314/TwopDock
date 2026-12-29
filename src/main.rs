@@ -44,7 +44,8 @@ use windows::Win32::UI::Shell::{
     NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
     KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterDeviceNotificationW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
@@ -54,8 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_FOCUS, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MENUSTART, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
     OBJID_WINDOW, SM_CXSMICON, SM_CYSMICON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CREATE, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW,
+    WM_CLOSE, WM_CREATE, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -919,6 +920,11 @@ unsafe extern "system" fn host_wnd_proc(
             log_msg("TaskbarCreated received; re-registering tray icon and syncing Dock");
             register_tray_icon(hwnd, ctrl.tray_icon);
             let _ = sync_dock_visibility(ctrl);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

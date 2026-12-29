@@ -1,4 +1,6 @@
 /target/
+/dist/
+/portable/
 .cargo/
 *.exe
 .vscode/
