@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -43,23 +45,36 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadIconW,
-    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
-    SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
-    DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE,
-    DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DEV_BROADCAST_DEVICEINTERFACE_W, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MSG, SM_CXSMICON, SM_CYSMICON, WM_APP, WM_CREATE, WM_DEVICECHANGE,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+    KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
+    DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_FOCUS, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUSTART, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
+    OBJID_WINDOW, SM_CXSMICON, SM_CYSMICON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CREATE, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_APP_DEVICES_UPDATED: u32 = WM_APP + 2;
 const WM_APP_DEVICE_EVENT: u32 = WM_APP + 3;
+const WM_APP_ZORDER_EVENT: u32 = WM_APP + 4;
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_VISIBILITY_ID: usize = 1001;
 const TIMER_DEBOUNCE_REFRESH: usize = 1002;
 const TIMER_FOLLOWUP_REFRESH: usize = 1003;
+const TIMER_ZORDER_BURST: usize = 1004;
+const ZORDER_EVENT_ENSURE: u8 = 0b01;
+const ZORDER_EVENT_FOREGROUND: u8 = 0b10;
+const ZORDER_BURST_INTERVAL_MS: u32 = 25;
+const ZORDER_BURST_TICKS: u8 = 8;
+
+static WIN_EVENT_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_TRAY_PID: AtomicU32 = AtomicU32::new(0);
+static ZORDER_EVENT_FLAGS: AtomicU8 = AtomicU8::new(0);
 
 fn log_msg(s: &str) {
     let p = std::env::temp_dir().join("battery_dock.log");
@@ -82,6 +97,10 @@ fn copy_tray_text(dest: &mut [u16], text: &str) {
 }
 
 fn show_low_battery_alert(hwnd: HWND, device: &DeviceBattery, pct: u8) {
+    send_tray_notification(hwnd, "低电量提醒", &format!("电量仅剩 {pct}%，请及时充电：{}", device.name));
+}
+
+fn send_tray_notification(hwnd: HWND, title: &str, message: &str) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -90,11 +109,10 @@ fn show_low_battery_alert(hwnd: HWND, device: &DeviceBattery, pct: u8) {
         dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
         ..Default::default()
     };
-    copy_tray_text(&mut nid.szInfoTitle, "低电量提醒");
-    copy_tray_text(&mut nid.szInfo, &format!("电量仅剩 {pct}%，请及时充电：{}", device.name));
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-    }
+    copy_tray_text(&mut nid.szInfoTitle, title);
+    copy_tray_text(&mut nid.szInfo, message);
+    let accepted = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() };
+    log_msg(&format!("Tray notification {title}: accepted={accepted}"));
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -323,6 +341,88 @@ fn query_input_snapshot() -> Option<((i32, i32), u32)> {
     }
 }
 
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let target_val = WIN_EVENT_TARGET_HWND.load(Ordering::Acquire);
+    if target_val == 0 {
+        return;
+    }
+    let flag = if event == EVENT_SYSTEM_FOREGROUND {
+        ZORDER_EVENT_FOREGROUND
+    } else if event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED {
+        if id_object == OBJID_WINDOW.0 && !hwnd.is_invalid() {
+            ZORDER_EVENT_ENSURE
+        } else {
+            0
+        }
+    } else if (EVENT_SYSTEM_MENUSTART..=EVENT_SYSTEM_CAPTUREEND).contains(&event)
+        || event == EVENT_OBJECT_FOCUS
+    {
+        let tray_pid = ACTIVE_TRAY_PID.load(Ordering::Relaxed);
+        if tray_pid != 0 && !hwnd.is_invalid() {
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == tray_pid {
+                ZORDER_EVENT_ENSURE
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    if flag != 0 && ZORDER_EVENT_FLAGS.fetch_or(flag, Ordering::AcqRel) == 0 {
+        let _ = PostMessageW(
+            HWND(target_val as *mut c_void),
+            WM_APP_ZORDER_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+fn register_tray_icon(hwnd: HWND, tray_icon: Option<HICON>) {
+    unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: tray_icon.unwrap_or_default(),
+            ..Default::default()
+        };
+        let tip = to_wide("TwopDock");
+        let copy_len = tip.len().min(nid.szTip.len());
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        let tray_ok = Shell_NotifyIconW(NIM_ADD, &nid);
+        let err = GetLastError();
+        log_msg(&format!(
+            "Shell_NotifyIconW NIM_ADD = {tray_ok:?} icon={tray_icon:?} err={err:?}"
+        ));
+        if !tray_ok.as_bool() {
+            if let Ok(def_icon) = LoadIconW(None, IDI_APPLICATION) {
+                nid.hIcon = def_icon;
+                nid.uFlags = NIF_MESSAGE | NIF_ICON;
+                let retry = Shell_NotifyIconW(NIM_ADD, &nid);
+                log_msg(&format!(
+                    "Shell_NotifyIconW retry(IDI_APPLICATION) = {retry:?} err={:?}",
+                    GetLastError()
+                ));
+            }
+        }
+    }
+}
+
 struct AppController {
     config: Rc<RefCell<AppConfig>>,
     dock: Rc<DockWindow>,
@@ -331,14 +431,29 @@ struct AppController {
     poller: Arc<SharedPoller>,
     wake_monitor: RefCell<WakeActivityMonitor>,
     initial_poll_done: Cell<bool>,
+    zorder_burst_remaining: Cell<u8>,
     low_battery_tracker: RefCell<LowBatteryTracker>,
+    tray_icon: Option<HICON>,
+    wm_taskbar_created: u32,
+}
+
+fn sync_dock_visibility(ctrl: &AppController) -> bool {
+    let tick = ctrl.dock.tick_visibility_and_position();
+    ACTIVE_TRAY_PID.store(ctrl.dock.active_tray_pid(), Ordering::Relaxed);
+    if tick.newly_entered_fullscreen {
+        ctrl.all_flyout.hide();
+        ctrl.tray_menu.hide();
+    } else {
+        ctrl.all_flyout.sync_taskbar_hidden();
+    }
+    tick.is_fullscreen
 }
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_msg(&format!("PANIC: {info}"));
     }));
-    log_msg("=== Starting battery_dock ===");
+    log_msg("=== Starting battery_dock (v0.1.3-fixed-monitor-anchor) ===");
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -426,6 +541,7 @@ fn main() {
         let devs = poller_cfg.latest_devices.lock().unwrap().clone();
         if let Some(dock) = dock_cell_cfg.borrow().as_ref() {
             dock.update_devices(&devs, &c);
+            ACTIVE_TRAY_PID.store(dock.active_tray_pid(), Ordering::Relaxed);
         }
     });
 
@@ -467,8 +583,19 @@ fn main() {
         PostQuitMessage(0);
     });
 
-    let tray_menu = Rc::new(TrayMenuFlyout::new(d2d.clone(), on_open_main, on_quit).unwrap());
+    let on_test_notification: Rc<dyn Fn()> = Rc::new(move || {
+        send_tray_notification(msg_hwnd, "TwopDock 通知测试", "Windows 通知通道正常。");
+    });
+    let tray_menu = Rc::new(
+        TrayMenuFlyout::new(d2d.clone(), on_open_main, on_test_notification, on_quit).unwrap(),
+    );
     log_msg("tray_menu ok");
+
+    let tray_icon = load_tray_icon();
+    let wm_taskbar_created = unsafe {
+        let msg_name = to_wide("TaskbarCreated");
+        RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()))
+    };
 
     let controller = Rc::new(AppController {
         config: config.clone(),
@@ -478,38 +605,18 @@ fn main() {
         poller: poller.clone(),
         wake_monitor: RefCell::new(WakeActivityMonitor::new()),
         initial_poll_done: Cell::new(false),
+        zorder_burst_remaining: Cell::new(0),
         low_battery_tracker: RefCell::new(LowBatteryTracker::default()),
+        tray_icon,
+        wm_taskbar_created,
     });
     let ctrl_ptr = Rc::into_raw(controller.clone());
     unsafe {
         SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, ctrl_ptr as isize);
     }
 
-    let tray_icon = load_tray_icon();
+    register_tray_icon(msg_hwnd, tray_icon);
     unsafe {
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: msg_hwnd,
-            uID: TRAY_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY_CALLBACK,
-            hIcon: tray_icon.unwrap_or_default(),
-            ..Default::default()
-        };
-        let tip = to_wide("TwopDock");
-        let copy_len = tip.len().min(nid.szTip.len());
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-        let tray_ok = Shell_NotifyIconW(NIM_ADD, &nid);
-        let err = GetLastError();
-        log_msg(&format!("Shell_NotifyIconW NIM_ADD = {tray_ok:?} icon={:?} err={err:?}", tray_icon));
-        if !tray_ok.as_bool() {
-            if let Ok(def_icon) = LoadIconW(None, IDI_APPLICATION) {
-                nid.hIcon = def_icon;
-                nid.uFlags = NIF_MESSAGE | NIF_ICON;
-                let retry = Shell_NotifyIconW(NIM_ADD, &nid);
-                log_msg(&format!("Shell_NotifyIconW retry(IDI_APPLICATION) = {retry:?} err={:?}", GetLastError()));
-            }
-        }
         let _ = SetTimer(msg_hwnd, TIMER_VISIBILITY_ID, 500, None);
     }
 
@@ -519,11 +626,21 @@ fn main() {
     thread::spawn(move || {
         let mut prev: Vec<DeviceBattery> = initial_prev;
         let mut last_cache_save = Instant::now();
+        let mut first_poll = true;
         loop {
             let start_gen = poller_bg.state.lock().unwrap().refresh_gen;
             let devs = hid::collect_all_batteries(&prev);
-            log_msg(&format!("Collected {} devices: {:?}", devs.len(), devs.iter().map(|d| (&d.name, d.percentage, d.online)).collect::<Vec<_>>()));
             let state_changed = !devices_display_eq(&prev, &devs);
+            if first_poll || state_changed {
+                log_msg(&format!(
+                    "Collected {} devices (name, battery, online, charging): {:?}",
+                    devs.len(),
+                    devs.iter()
+                        .map(|d| (&d.name, d.percentage, d.online, d.charging))
+                        .collect::<Vec<_>>()
+                ));
+                first_poll = false;
+            }
             let periodic_save =
                 devs.iter().any(|d| d.online) && last_cache_save.elapsed() >= Duration::from_secs(300);
             if state_changed || periodic_save {
@@ -611,7 +728,47 @@ fn main() {
         .update_devices(&cached_devices, query_input_snapshot());
     dock.update_devices(&cached_devices, &config.borrow());
     all_flyout.update_devices(&cached_devices);
-    dock.tick_visibility_and_position();
+    let _ = dock.tick_visibility_and_position();
+    ACTIVE_TRAY_PID.store(dock.active_tray_pid(), Ordering::Relaxed);
+    WIN_EVENT_TARGET_HWND.store(msg_hwnd.0 as isize, Ordering::Release);
+
+    let win_event_hooks = unsafe {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let h_fg = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_CAPTUREEND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h_focus = SetWinEventHook(
+            EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_FOCUS,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let h_cloak = SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        log_msg(&format!(
+            "SetWinEventHook: fg={} focus={} cloak={}",
+            !h_fg.is_invalid(),
+            !h_focus.is_invalid(),
+            !h_cloak.is_invalid()
+        ));
+        [h_fg, h_focus, h_cloak]
+    };
     log_msg("Entering message loop");
 
     unsafe {
@@ -619,6 +776,13 @@ fn main() {
         while GetMessageW(&mut msg, None, 0, 0).into() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        WIN_EVENT_TARGET_HWND.store(0, Ordering::Release);
+        for hook in win_event_hooks {
+            if !hook.is_invalid() {
+                let _ = UnhookWinEvent(hook);
+            }
         }
 
         if let Some(h) = cm_inst_notify {
@@ -662,7 +826,6 @@ unsafe extern "system" fn host_wnd_proc(
 
     match msg {
         WM_APP_DEVICES_UPDATED => {
-            log_msg("WM_APP_DEVICES_UPDATED start");
             let devs = ctrl.poller.latest_devices.lock().unwrap().clone();
             let cfg = ctrl.config.borrow().clone();
             let alerts = ctrl.low_battery_tracker.borrow_mut().update(&devs, &cfg);
@@ -673,12 +836,11 @@ unsafe extern "system" fn host_wnd_proc(
                 .borrow_mut()
                 .update_devices(&devs, query_input_snapshot());
             ctrl.dock.update_devices(&devs, &cfg);
-            log_msg("WM_APP_DEVICES_UPDATED dock updated");
+            ACTIVE_TRAY_PID.store(ctrl.dock.active_tray_pid(), Ordering::Relaxed);
             ctrl.all_flyout.update_devices(&devs);
             if !ctrl.initial_poll_done.replace(true) && devs.iter().any(|d| !d.online) {
                 let _ = SetTimer(hwnd, TIMER_FOLLOWUP_REFRESH, 1500, None);
             }
-            log_msg("WM_APP_DEVICES_UPDATED done");
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
@@ -692,17 +854,19 @@ unsafe extern "system" fn host_wnd_proc(
             let _ = SetTimer(hwnd, TIMER_DEBOUNCE_REFRESH, 400, None);
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            let _ = sync_dock_visibility(ctrl);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_VISIBILITY_ID {
-                ctrl.dock.tick_visibility_and_position();
-                ctrl.all_flyout.sync_taskbar_hidden();
+                let _ = sync_dock_visibility(ctrl);
                 if let Some((pos, input_time)) = query_input_snapshot() {
                     if ctrl
                         .wake_monitor
                         .borrow_mut()
                         .tick(Instant::now(), pos, input_time)
                     {
-                        log_msg("Input activity detected while device sleeping, triggering wake refresh");
                         ctrl.poller.request_refresh();
                         let _ = SetTimer(hwnd, TIMER_FOLLOWUP_REFRESH, 1500, None);
                     }
@@ -715,6 +879,31 @@ unsafe extern "system" fn host_wnd_proc(
             } else if wparam.0 == TIMER_FOLLOWUP_REFRESH {
                 let _ = KillTimer(hwnd, TIMER_FOLLOWUP_REFRESH);
                 ctrl.poller.request_refresh();
+            } else if wparam.0 == TIMER_ZORDER_BURST {
+                ctrl.dock.ensure_zorder_above_active_tray();
+                let rem = ctrl.zorder_burst_remaining.get().saturating_sub(1);
+                ctrl.zorder_burst_remaining.set(rem);
+                if rem == 0 {
+                    let _ = KillTimer(hwnd, TIMER_ZORDER_BURST);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_ZORDER_EVENT => {
+            let flags = ZORDER_EVENT_FLAGS.swap(0, Ordering::AcqRel);
+            if (flags & ZORDER_EVENT_FOREGROUND) != 0 {
+                let is_fullscreen = sync_dock_visibility(ctrl);
+                if is_fullscreen {
+                    ctrl.zorder_burst_remaining.set(0);
+                    let _ = KillTimer(hwnd, TIMER_ZORDER_BURST);
+                } else {
+                    ctrl.zorder_burst_remaining.set(ZORDER_BURST_TICKS);
+                    let _ = SetTimer(hwnd, TIMER_ZORDER_BURST, ZORDER_BURST_INTERVAL_MS, None);
+                }
+            } else if (flags & ZORDER_EVENT_ENSURE) != 0 {
+                ctrl.dock.ensure_zorder_above_active_tray();
+                ctrl.zorder_burst_remaining.set(ZORDER_BURST_TICKS);
+                let _ = SetTimer(hwnd, TIMER_ZORDER_BURST, ZORDER_BURST_INTERVAL_MS, None);
             }
             LRESULT(0)
         }
@@ -725,6 +914,12 @@ unsafe extern "system" fn host_wnd_proc(
             } else if event == WM_RBUTTONUP {
                 ctrl.tray_menu.show_near_cursor();
             }
+            LRESULT(0)
+        }
+        _ if ctrl.wm_taskbar_created != 0 && msg == ctrl.wm_taskbar_created => {
+            log_msg("TaskbarCreated received; re-registering tray icon and syncing Dock");
+            register_tray_icon(hwnd, ctrl.tray_icon);
+            let _ = sync_dock_visibility(ctrl);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

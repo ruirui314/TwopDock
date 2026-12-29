@@ -22,14 +22,15 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
     SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HBITMAP, HDC, PAINTSTRUCT,
+    DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, PAINTSTRUCT,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClientRect, IsWindowVisible, UpdateLayeredWindow, ULW_ALPHA,
+    FindWindowExW, FindWindowW, GetClientRect, IsWindowVisible, UpdateLayeredWindow, ULW_ALPHA,
 };
 
 pub fn debug_log(s: &str) {
@@ -179,10 +180,37 @@ pub fn is_taskbar_hidden() -> bool {
         let auto_hide = (state & ABS_AUTOHIDE as usize) != 0;
 
         let taskbar_name = to_wide("Shell_TrayWnd");
-        let tray_visible = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null())
+        let primary_visible = FindWindowW(PCWSTR(taskbar_name.as_ptr()), PCWSTR::null())
             .is_ok_and(|h| !h.is_invalid() && IsWindowVisible(h).as_bool());
 
-        resolve_taskbar_hidden(auto_hide, tray_visible)
+        let any_tray_visible = if primary_visible {
+            true
+        } else {
+            let sec_name = to_wide("Shell_SecondaryTrayWnd");
+            let mut cur = HWND::default();
+            let mut found_visible = false;
+            for _ in 0..32 {
+                let Ok(next) = FindWindowExW(
+                    HWND::default(),
+                    cur,
+                    PCWSTR(sec_name.as_ptr()),
+                    PCWSTR::null(),
+                ) else {
+                    break;
+                };
+                if next.is_invalid() || next == cur {
+                    break;
+                }
+                if IsWindowVisible(next).as_bool() {
+                    found_visible = true;
+                    break;
+                }
+                cur = next;
+            }
+            found_visible
+        };
+
+        resolve_taskbar_hidden(auto_hide, any_tray_visible)
     }
 }
 
@@ -969,6 +997,18 @@ pub fn get_window_dpi_scale(hwnd: HWND) -> f32 {
             1.0
         } else {
             dpi as f32 / 96.0
+        }
+    }
+}
+
+pub fn get_monitor_dpi_scale(mon: HMONITOR) -> f32 {
+    unsafe {
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+            dpi_x as f32 / 96.0
+        } else {
+            1.0
         }
     }
 }

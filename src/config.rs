@@ -109,6 +109,9 @@ pub struct AppConfig {
     /// 电量条样式：横向（默认）/ 竖向
     #[serde(default)]
     pub battery_bar_style: BatteryBarStyle,
+    /// 指定 Dock 固定显示的显示器设备名（如 `\\.\DISPLAY2`）；None 表示跟随系统主屏
+    #[serde(default)]
+    pub display_monitor: Option<String>,
     #[serde(default = "default_true")]
     pub low_battery_notify: bool,
     #[serde(default = "default_low_battery_threshold")]
@@ -123,6 +126,7 @@ impl Default for AppConfig {
             use_system_accent: true,
             hide_sleeping: false,
             battery_bar_style: BatteryBarStyle::Horizontal,
+            display_monitor: None,
             low_battery_notify: true,
             low_battery_threshold: default_low_battery_threshold(),
         }
@@ -176,6 +180,13 @@ pub fn save_device_cache(devices: &[DeviceBattery]) {
 }
 
 impl AppConfig {
+    pub fn preferred_display_monitor(&self) -> Option<&str> {
+        self.display_monitor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn battery_warning_threshold(&self) -> u8 {
         self.low_battery_threshold.clamp(5, 50)
     }
@@ -363,5 +374,26 @@ mod tests {
         let serialized = serde_json::to_string(&cfg).unwrap();
         let roundtrip: AppConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip.battery_bar_style, BatteryBarStyle::Vertical);
+    }
+
+    #[test]
+    fn display_monitor_defaults_to_none_and_roundtrips_with_trimming() {
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"poll_interval_secs":60,"merge_same_category":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.display_monitor, None);
+        assert_eq!(legacy.preferred_display_monitor(), None);
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.preferred_display_monitor(), None);
+
+        cfg.display_monitor = Some("  ".to_string());
+        assert_eq!(cfg.preferred_display_monitor(), None);
+
+        cfg.display_monitor = Some(r"\\.\DISPLAY5".to_string());
+        let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.display_monitor.as_deref(), Some(r"\\.\DISPLAY5"));
+        assert_eq!(saved.preferred_display_monitor(), Some(r"\\.\DISPLAY5"));
     }
 }
