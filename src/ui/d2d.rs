@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub fn debug_log(s: &str) {
     use std::io::Write;
-    let p = std::env::temp_dir().join("battery_dock.log");
+    let p = std::env::temp_dir().join("twopdock.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{s}");
     }

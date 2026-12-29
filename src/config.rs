@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
@@ -133,18 +133,43 @@ impl Default for AppConfig {
     }
 }
 
-fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
+fn app_data_dir_in(base: &Path, app_dir: &str) -> PathBuf {
+    base.join(app_dir)
+}
+
+fn app_data_base() -> PathBuf {
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("BatteryDock").join("config.json")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn config_path() -> PathBuf {
+    app_data_dir_in(&app_data_base(), APP_NAME).join("config.json")
 }
 
 fn device_cache_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("BatteryDock").join("device_cache.json")
+    app_data_dir_in(&app_data_base(), APP_NAME).join("device_cache.json")
+}
+
+fn migrate_file_if_missing(src: &Path, dst: &Path) -> bool {
+    if dst.exists() || !src.exists() {
+        return false;
+    }
+    if let Some(parent) = dst.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    fs::copy(src, dst).is_ok()
+}
+
+pub fn migrate_legacy_app_data() {
+    let base = app_data_base();
+    let legacy_dir = app_data_dir_in(&base, LEGACY_APP_NAME);
+    let current_dir = app_data_dir_in(&base, APP_NAME);
+    for file in ["config.json", "device_cache.json"] {
+        let _ = migrate_file_if_missing(&legacy_dir.join(file), &current_dir.join(file));
+    }
 }
 
 pub(crate) fn normalize_cached_devices(devs: &mut [DeviceBattery], now_ts: u64) {
@@ -213,10 +238,79 @@ impl AppConfig {
 }
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const APP_NAME: &str = "BatteryDock";
+const STARTUP_APPROVED_RUN_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+const APP_NAME: &str = "TwopDock";
+const LEGACY_APP_NAME: &str = "BatteryDock";
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn delete_registry_value(subkey: &str, value_name: &str) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub = to_wide(subkey);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let val = to_wide(value_name);
+            let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+pub fn migrate_legacy_autostart() {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub = to_wide(RUN_KEY);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let legacy_val = to_wide(LEGACY_APP_NAME);
+            let has_legacy =
+                RegQueryValueExW(hkey, PCWSTR(legacy_val.as_ptr()), None, None, None, None).is_ok();
+            if has_legacy {
+                let current_val = to_wide(APP_NAME);
+                let has_current =
+                    RegQueryValueExW(hkey, PCWSTR(current_val.as_ptr()), None, None, None, None)
+                        .is_ok();
+                if !has_current {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let exe_str = format!("\"{}\"", exe.display());
+                        let wide_exe = to_wide(&exe_str);
+                        let bytes = std::slice::from_raw_parts(
+                            wide_exe.as_ptr() as *const u8,
+                            wide_exe.len() * 2,
+                        );
+                        let _ = RegSetValueExW(
+                            hkey,
+                            PCWSTR(current_val.as_ptr()),
+                            0,
+                            REG_SZ,
+                            Some(bytes),
+                        );
+                    }
+                }
+                let _ = RegDeleteValueW(hkey, PCWSTR(legacy_val.as_ptr()));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    delete_registry_value(STARTUP_APPROVED_RUN_KEY, LEGACY_APP_NAME);
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -263,8 +357,11 @@ pub fn set_autostart_enabled(enable: bool) {
         } else {
             let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
         }
+        let legacy_val = to_wide(LEGACY_APP_NAME);
+        let _ = RegDeleteValueW(hkey, PCWSTR(legacy_val.as_ptr()));
         let _ = RegCloseKey(hkey);
     }
+    delete_registry_value(STARTUP_APPROVED_RUN_KEY, LEGACY_APP_NAME);
 }
 
 #[cfg(test)]
@@ -395,5 +492,55 @@ mod tests {
         let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(saved.display_monitor.as_deref(), Some(r"\\.\DISPLAY5"));
         assert_eq!(saved.preferred_display_monitor(), Some(r"\\.\DISPLAY5"));
+    }
+
+    #[test]
+    fn app_paths_use_twopdock_directory() {
+        let cfg = config_path();
+        let cache = device_cache_path();
+        assert_eq!(cfg.file_name().and_then(|s| s.to_str()), Some("config.json"));
+        assert_eq!(
+            cfg.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            Some("TwopDock")
+        );
+        assert_eq!(
+            cache.file_name().and_then(|s| s.to_str()),
+            Some("device_cache.json")
+        );
+        assert_eq!(
+            cache.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            Some("TwopDock")
+        );
+    }
+
+    #[test]
+    fn migrate_file_if_missing_copies_only_when_needed() {
+        let root = std::env::temp_dir().join(format!(
+            "twopdock_migrate_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let src = root.join("BatteryDock").join("config.json");
+        let dst = root.join("TwopDock").join("config.json");
+
+        assert!(!migrate_file_if_missing(&src, &dst));
+
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, r#"{"poll_interval_secs":30}"#).unwrap();
+        assert!(migrate_file_if_missing(&src, &dst));
+        assert_eq!(
+            fs::read_to_string(&dst).unwrap(),
+            r#"{"poll_interval_secs":30}"#
+        );
+
+        fs::write(&src, r#"{"poll_interval_secs":15}"#).unwrap();
+        fs::write(&dst, r#"{"poll_interval_secs":120}"#).unwrap();
+        assert!(!migrate_file_if_missing(&src, &dst));
+        assert_eq!(
+            fs::read_to_string(&dst).unwrap(),
+            r#"{"poll_interval_secs":120}"#
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

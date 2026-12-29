@@ -19,7 +19,7 @@
 ## 下载与使用
 
 1. 前往 [Releases](https://github.com/ruirui314/TwopDock/releases) 页面下载最新版本。
-2. 运行 `battery_dock.exe` 即可在任务栏与系统托盘中使用。
+2. 运行 `TwopDock.exe` 即可在任务栏与系统托盘中使用。
 
 如需自行编译，安装 Rust 后在项目根目录执行 `cargo build --release`。
 

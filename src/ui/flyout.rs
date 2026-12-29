@@ -557,7 +557,7 @@ impl AllDevicesFlyout {
     ) -> windows::core::Result<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
-            let class_name = to_wide("BatteryDockAllDevicesAcrylic");
+            let class_name = to_wide("TwopDockAllDevicesAcrylic");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -1832,7 +1832,7 @@ impl TrayMenuFlyout {
     ) -> windows::core::Result<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
-            let class_name = to_wide("BatteryDockTrayMenu");
+            let class_name = to_wide("TwopDockTrayMenu");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,

@@ -77,7 +77,7 @@ static ACTIVE_TRAY_PID: AtomicU32 = AtomicU32::new(0);
 static ZORDER_EVENT_FLAGS: AtomicU8 = AtomicU8::new(0);
 
 fn log_msg(s: &str) {
-    let p = std::env::temp_dir().join("battery_dock.log");
+    let p = std::env::temp_dir().join("twopdock.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{s}");
     }
@@ -453,19 +453,22 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_msg(&format!("PANIC: {info}"));
     }));
-    log_msg("=== Starting battery_dock (v0.1.3-fixed-monitor-anchor) ===");
+    log_msg(&format!("=== Starting TwopDock v{} ===", env!("CARGO_PKG_VERSION")));
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let mutex_name = to_wide("Local\\BatteryDockSingleInstanceMutex");
+        let mutex_name = to_wide("Local\\TwopDockSingleInstanceMutex");
         let _mutex = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr()));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log_msg("Already running, exiting");
             return;
         }
     }
+
+    config::migrate_legacy_app_data();
+    config::migrate_legacy_autostart();
 
     let d2d = match D2dResources::new() {
         Ok(d) => Rc::new(d),
@@ -489,7 +492,8 @@ fn main() {
 
     let msg_hwnd = unsafe {
         let hinstance = GetModuleHandleW(None).unwrap();
-        let cls = to_wide("BatteryDockMsgHost");
+        let cls = to_wide("TwopDockMsgHost");
+        let title = to_wide("TwopDock");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(host_wnd_proc),
@@ -501,7 +505,7 @@ fn main() {
         match CreateWindowExW(
             Default::default(),
             PCWSTR(cls.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(title.as_ptr()),
             Default::default(),
             0,
             0,

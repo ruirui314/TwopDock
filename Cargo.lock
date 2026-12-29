@@ -3,8 +3,8 @@
 version = 4
 
 [[package]]
-name = "battery_dock"
-version = "0.1.1"
+name = "TwopDock"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",

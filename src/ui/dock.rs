@@ -1193,7 +1193,7 @@ impl DockTooltip {
     fn new(d2d: Rc<D2dResources>) -> windows::core::Result<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
-            let class_name = to_wide("BatteryDockSlotTooltip");
+            let class_name = to_wide("TwopDockSlotTooltip");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -1474,7 +1474,7 @@ impl DockWindow {
     ) -> windows::core::Result<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
-            let class_name = to_wide("BatteryDockTaskbarOverlay");
+            let class_name = to_wide("TwopDockTaskbarOverlay");
 
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
